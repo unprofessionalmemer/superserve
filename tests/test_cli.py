@@ -47,8 +47,8 @@ def test_pi_install_respects_model_flag(tmp_path):
     old = cli.AGENT_DIR
     cli.AGENT_DIR = tmp_path
     try:
-        cli.cmd_pi_install(type("A", (), {"model": "deepseek-coder:6.7b-instruct"}))
+        cli.cmd_pi_install(type("A", (), {"model": "qwen2.5-coder:7b"}))
         data = json.loads((tmp_path / "models.json").read_text())
-        assert data["providers"]["ollama"]["models"][0]["id"] == "deepseek-coder:6.7b-instruct"
+        assert data["providers"]["ollama"]["models"][0]["id"] == "qwen2.5-coder:7b"
     finally:
         cli.AGENT_DIR = old

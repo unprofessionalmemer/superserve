@@ -67,17 +67,26 @@ work whether Ollama is on your `PATH` or only in the project directory.
 
 ## Choosing a model
 
-DeepSeek Coder has several variants. Pick based on your VRAM:
+SuperServe defaults to **`qwen2.5-coder:7b`** because it supports the **tool calls** that pi needs for agentic coding
+(`read`, `bash`, `edit`, `write`, etc.).
 
-| Model tag                | Size  | Fits 8GB VRAM |
-|--------------------------|-------|---------------|
-| `deepseek-coder:6.7b-instruct` | ~4GB  | ✅ comfortably |
-| `deepseek-coder-v2:lite` | ~5.4GB| ✅ comfortably |
-| `deepseek-coder-v2:16b`  | ~9GB  | ⚠️ tight / offloads to CPU |
+> ⚠️ **Why not deepseek-coder-v2:lite?**
+> `deepseek-coder-v2:lite` on Ollama ships with only `completion`/`insert` capabilities and **no tool support**.
+> pi's agentic coding depends on tools, so requests fail with `error: does not support tools`. A custom
+> tool template removes that error but the base weights are not tool-trained and emit malformed tool calls.
+> `qwen2.5-coder:7b` is tool-capable out of the box and is an excellent fit for a coding agent.
 
-Pass a model with `--model`:
+| Model tag                | Size    | Tools | Notes                          |
+|--------------------------|---------|-------|--------------------------------|
+| `qwen2.5-coder:7b`       | ~4.7GB  | ✅    | **default**, agentic coding     |
+| `deepseek-coder:6.7b-instruct` | ~4GB | ❌ | code completion only           |
+| `deepseek-coder-v2:lite` | ~8.9GB  | ❌    | no pi agentic tool support     |
+| `deepseek-coder-v2:16b`  | ~9GB    | ⚠️    | tight for 8GB VRAM             |
+
+Pass a different model with `--model`:
 ```bash
-./bin/superserve setup --model deepseek-coder:6.7b-instruct
+./bin/superserve setup --model qwen2.5-coder:7b
+./bin/superserve pi-install --model qwen2.5-coder:7b
 ```
 
 ## How pi integration works

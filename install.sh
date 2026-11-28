@@ -10,7 +10,7 @@
 # without a root/sudo terminal.
 set -euo pipefail
 
-MODEL="${MODEL:-deepseek-coder-v2:lite}"
+MODEL="${MODEL:-qwen2.5-coder:7b}"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_BIN="${SELF_DIR}/.ollama/bin/ollama"
 
