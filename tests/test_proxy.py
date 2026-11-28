@@ -21,6 +21,23 @@ def test_looks_like_tool_call():
     assert not looks_like_tool_call(123)
 
 
+def test_looks_like_tool_call_handles_markdown_fence():
+    fenced = '```json\n{"name": "bash", "arguments": {"command": "echo hi"}}\n```'
+    assert looks_like_tool_call(fenced)
+
+
+def test_looks_like_tool_call_handles_prose_prefix():
+    wrapped = 'Here is the tool call:\n{"name": "bash", "arguments": {"command": "pwd"}}'
+    assert looks_like_tool_call(wrapped)
+
+
+def test_parse_tool_call_handles_markdown_fence():
+    fenced = '```json\n{"name": "bash", "arguments": {"command": "echo hi"}}\n```'
+    name, args = parse_tool_call(fenced)
+    assert name == "bash"
+    assert '"echo hi"' in args
+
+
 def test_rewrite_tool_response_nonstream():
     body = {
         "choices": [

@@ -81,23 +81,23 @@ work whether Ollama is on your `PATH` or only in the project directory.
 
 ## Choosing a model
 
-SuperServe defaults to **`qwen2.5-coder:7b`** because it supports the **tool calls** that pi needs for agentic coding
-(`read`, `bash`, `edit`, `write`, etc.).
+SuperServe defaults to **`qwen2.5-coder:14b`** because it supports the **tool calls** that pi needs for agentic coding
+(`read`, `bash`, `edit`, `write`, etc.) and is large enough to follow instructions reliably.
 
 > ⚠️ **Why not deepseek-coder-v2:lite?**
 > `deepseek-coder-v2:lite` on Ollama ships with only `completion`/`insert` capabilities and **no tool support**.
 > pi's agentic coding depends on tools, so requests fail with `error: does not support tools`. A custom
 > tool template removes that error but the base weights are not tool-trained and emit malformed tool calls.
-> `qwen2.5-coder:7b` is tool-capable out of the box and is an excellent fit for a coding agent.
+> `qwen2.5-coder` is tool-capable out of the box and is an excellent fit for a coding agent.
 
-| Model tag                | Size    | Tools | Notes                          |
+| Model tag                | Size    | Tools | GPU fit (8GB VRAM)             |
 |--------------------------|---------|-------|--------------------------------|
-| `qwen2.5-coder:7b`       | ~4.7GB  | ✅    | **default**, agentic coding     |
-| `deepseek-coder:6.7b-instruct` | ~4GB | ❌ | code completion only           |
+| `qwen2.5-coder:14b`      | ~9.0GB  | ✅    | partial, offloads to CPU (default) |
+| `qwen2.5-coder:7b`       | ~4.7GB  | ✅    | fully on GPU, faster           |
 | `deepseek-coder-v2:lite` | ~8.9GB  | ❌    | no pi agentic tool support     |
-| `deepseek-coder-v2:16b`  | ~9GB    | ⚠️    | tight for 8GB VRAM             |
+| `deepseek-coder-v2:16b`  | ~9GB    | ⚠️    | tight / offloads heavily       |
 
-Pass a different model with `--model`:
+A smaller 7b model is available if you prefer speed over accuracy:
 ```bash
 ./bin/superserve setup --model qwen2.5-coder:7b
 ./bin/superserve pi-install --model qwen2.5-coder:7b

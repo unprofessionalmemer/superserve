@@ -26,6 +26,7 @@ Run:  python -m superserve.proxy [--port 11435] [--upstream http://127.0.0.1:114
 
 import argparse
 import json
+import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,17 +35,44 @@ from urllib import request as urllib_request
 DEFAULT_PORT = 11435
 DEFAULT_UPSTREAM = "http://127.0.0.1:11434"
 
-# Map a few OpenAI tool-call variants to a canonical {name, arguments}.
-def looks_like_tool_call(text):
+# Strip fenced code blocks and surrounding prose so a Json tool call nested in a
+# ```json ... ``` fence (or wrapped in extra text) is still recognized.
+_CODE_FENCE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?```\s*$", re.DOTALL)
+
+
+def _candidate_json(text):
+    """Return a string of text to test as a JSON tool call, or None."""
     if not isinstance(text, str) or not text.strip():
+        return None
+    m = _CODE_FENCE.match(text)
+    if m:
+        return m.group(1).strip()
+    # If there is text before the first '{', take from the first '{' to the last '}'.
+    first = text.find("{")
+    last = text.rfind("}")
+    if first != -1 and last != -1 and last > first:
+        return text[first : last + 1].strip()
+    return text.strip()
+
+
+def looks_like_tool_call(text):
+    candidate = _candidate_json(text)
+    if not candidate:
         return False
-    t = text.strip()
-    if not (t.startswith("{") and t.endswith("}")):
+    if not (candidate.startswith("{") and candidate.endswith("}")):
         return False
     try:
-        obj = json.loads(t)
+        obj = json.loads(candidate)
     except Exception:
-        return False
+        # A partial JSON tool call (truncated) may still be actionable if it
+        # already carries the name and at least a partial arguments object.
+        if '"name"' in candidate and ('"arguments"' in candidate or '"parameters"' in candidate or '"args"' in candidate):
+            try:
+                obj = json.loads(candidate + "}")
+            except Exception:
+                return False
+        else:
+            return False
     return (
         isinstance(obj, dict)
         and isinstance(obj.get("name"), str)
@@ -53,7 +81,10 @@ def looks_like_tool_call(text):
 
 
 def parse_tool_call(text):
-    obj = json.loads(text.strip())
+    candidate = _candidate_json(text)
+    if candidate is None:
+        raise ValueError(f"not a tool call: {text!r}")
+    obj = json.loads(candidate)
     name = obj["name"]
     raw = obj.get("arguments") or obj.get("parameters") or obj.get("args") or {}
     if isinstance(raw, (dict, list)):
@@ -249,7 +280,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             chunks.append((obj, data))
 
         text = "".join(content_parts)
-        sys.stderr.write(f"[proxy] stream content len={len(text)} text={text[:60]!r}\n")
+        sys.stderr.write(f"[proxy] stream content len={len(text)} text={text[:200]!r} tool={looks_like_tool_call(text)}\n")
         if looks_like_tool_call(text):
             sys.stderr.write("[proxy] rewriting stream as tool call\n")
             out = rebuild_tool_stream(chunks, model_name, text)

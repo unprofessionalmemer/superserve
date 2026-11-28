@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import __version__
 
-DEFAULT_MODEL = "qwen2.5-coder:7b"
+DEFAULT_MODEL = "qwen2.5-coder:14b"
 OLlama_BIN_CANDIDATES = ["ollama"]
 OLLAMA_ENDPOINT = "http://localhost:11434"
 OLLAMA_COMPAT_ENDPOINT = "http://localhost:11434/v1"
