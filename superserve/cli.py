@@ -16,6 +16,14 @@ OLlama_BIN_CANDIDATES = ["ollama"]
 OLLAMA_ENDPOINT = "http://localhost:11434"
 OLLAMA_COMPAT_ENDPOINT = "http://localhost:11434/v1"
 
+BANNER = """
+     ▄▄▄▄▄▄▄    ▄▄▄▄▄▄▄    ▄▄        ┌──────────────────────────────────┐
+    █▄    ▄█   ██▄   ▄██  ██         │  SuperServe — local, zero-cost  │
+     ▄█▀▀█▄    ██▀▀▀██  ██          │  AI coding assistant           │
+    █▄    ▄█   ██    ██  ██          └──────────────────────────────────┘
+     ▀▀▀▀▀▀▀    ▀▀    ▀▀  ▀▀             runs 100% on this computer
+""".strip("\n")
+
 # SuperServe proxy: rewrites Ollama's inline tool calls into OpenAI format so
 # pi can execute tools. pi points here instead of straight at Ollama.
 PROXY_ENDPOINT = "http://localhost:11435"
@@ -92,10 +100,18 @@ def cmd_doctor(args):
         print(f"[MISS] pi integration not installed. Run `superserve pi-install`.")
 
 
-def is_ollama_running():
+def is_ollama_running(silent=False):
     """Determine whether the local Ollama server is up."""
     if not cmd_instance_has_ollama():
         return False
+    if silent:
+        import subprocess as _sp
+        try:
+            _sp.run([_ollama_bin(), "list"], capture_output=True, text=True,
+                    env={**os.environ, "OLLAMA_HOST": OLLAMA_ENDPOINT}, timeout=8)
+            return True
+        except Exception:
+            return False
     # `ollama list` hits the local server and fails if it's down.
     result = _run(["ollama", "list"], capture=True, check=False)
     return result.returncode == 0
@@ -118,13 +134,13 @@ def list_models():
 def cmd_start(args):
     """Start the Ollama server (the model runtime) in the background."""
     print(f"Starting Ollama server at {OLLAMA_ENDPOINT} ...")
-    if is_ollama_running():
+    if is_ollama_running(silent=True):
         print("Ollama server is already running.")
         return
     subprocess.Popen([_ollama_bin(), "serve"],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(30):
-        if is_ollama_running():
+        if is_ollama_running(silent=True):
             print(f"Ollama server is running at {OLLAMA_ENDPOINT}")
             return
         time.sleep(1)
@@ -347,16 +363,67 @@ def cmd_stop_proxy(args):
 
 
 def cmd_chat(args):
-    """Start an interactive chat with the local model (raw test)."""
+    """Start the standalone interactive chat (no pi required)."""
     model = args.model or DEFAULT_MODEL
-    print(f"Starting interactive chat with {model} (Ctrl+D or /bye to quit)")
-    if not is_ollama_running():
-        print("Ollama server is not running. Run `superserve start` first.")
+    if not is_ollama_running(silent=True):
+        print("Ollama server is not running. Run `superserve up` first.")
         sys.exit(1)
+    from .chat import chat_loop
     try:
-        _run(["ollama", "run", model], check=False)
+        chat_loop(model)
     except KeyboardInterrupt:
         print("\nbye")
+
+
+def cmd_ask(args):
+    """One-shot standalone query (no pi required)."""
+    model = args.model or DEFAULT_MODEL
+    if not args.prompt:
+        print("Usage: superserve ask 'your question'")
+        sys.exit(1)
+    if not is_ollama_running(silent=True):
+        print("Ollama server is not running. Run `superserve up` first.")
+        sys.exit(1)
+    from .chat import ask_once
+    try:
+        ask_once(model, args.prompt)
+    except RuntimeError as e:
+        print(f"  ⚠  {e}")
+        sys.exit(1)
+
+
+def cmd_up(args):
+    """Start both the model server and the tool proxy with one command."""
+    print(f"{BANNER}")
+    print("Starting Ollama server and SuperServe proxy...\n")
+    cmd_start(args)
+    cmd_serve(args)
+    print(f"\n{BANNER}")
+    print("All components are up:")
+    print(f"  • Ollama engine   {OLLAMA_ENDPOINT}")
+    print(f"  • tool proxy      {PROXY_ENDPOINT}")
+    print(f"  • pi endpoint     {PROXY_COMPAT_ENDPOINT}")
+    print()
+    print("  Start a chat:    superserve chat")
+    print("  Ask a question:  superserve ask 'hi'")
+    print("  Use with pi:     /model -> SuperServe")
+
+
+def cmd_down(args):
+    """Stop both the proxy and the model server."""
+    print("Stopping SuperServe...")
+    cmd_stop_proxy(args)
+    cmd_stop(args)
+    print("All components stopped. See you next time!")
+
+
+def cmd_go(args):
+    """Start everything and drop straight into a chat."""
+    # Bring the server and proxy up (quietly, without the full banner) then chat.
+    cmd_start(args)
+    cmd_serve(args)
+    print()
+    cmd_chat(args)
 
 
 def main(argv=None):
@@ -398,7 +465,23 @@ def main(argv=None):
 
     sub.add_parser("stop-proxy", help="Stop the tool-call proxy.")
 
-    p_chat = sub.add_parser("chat", help="Interactive chat (raw test).")
+    p_up = sub.add_parser("up", help="Start the server + proxy together (one command).")
+    p_up.add_argument("--model", default=DEFAULT_MODEL)
+    p_up.set_defaults(func=cmd_up)
+
+    p_down = sub.add_parser("down", help="Stop the server + proxy together.")
+    p_down.set_defaults(func=cmd_down)
+
+    p_go = sub.add_parser("go", help="Start everything and begin a chat.")
+    p_go.add_argument("--model", default=DEFAULT_MODEL)
+    p_go.set_defaults(func=cmd_go)
+
+    p_ask = sub.add_parser("ask", help="One-shot standalone query (no pi).")
+    p_ask.add_argument("--model", default=DEFAULT_MODEL)
+    p_ask.add_argument("prompt", nargs="?", default=None)
+    p_ask.set_defaults(func=cmd_ask)
+
+    p_chat = sub.add_parser("chat", help="Interactive chat (no pi required).")
     p_chat.add_argument("--model", default=DEFAULT_MODEL)
     p_chat.set_defaults(func=cmd_chat)
 
@@ -415,6 +498,10 @@ def main(argv=None):
         "status": cmd_status,
         "serve": cmd_serve,
         "stop-proxy": cmd_stop_proxy,
+        "up": cmd_up,
+        "down": cmd_down,
+        "go": cmd_go,
+        "ask": cmd_ask,
         "chat": cmd_chat,
         "doctor": cmd_doctor,
     }

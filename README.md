@@ -53,17 +53,44 @@ Then, inside pi:
 ## CLI reference
 
 ```text
-superserve doctor        Check the whole setup
-superserve start         Start the Ollama model server
-superserve stop          Stop the Ollama model server
-superserve serve         Start the tool-call proxy for pi (:11435)
-superserve stop-proxy    Stop the tool-call proxy
-superserve install       Install the Ollama backend
-superserve pull --model  Download the model
-superserve pi-install    Write pi's models.json integration
-superserve setup         Full one-shot setup
-superserve status        Show runtime status
-superserve chat          Interactive chat (raw test)
+# Start everything (server + proxy) with one command
+superserve up             Start server + proxy
+superserve down           Stop server + proxy
+superserve go             Start everything, then begin a chat
+
+# Use SuperServe directly (no pi needed)
+superserve chat           Interactive chat REPL
+superserve ask "question"  One-shot query
+
+# Manage the engine
+superserve start          Start the Ollama model server
+superserve stop           Stop the Ollama model server
+superserve serve          Start the tool-call proxy for pi (:11435)
+superserve stop-proxy     Stop the tool-call proxy
+
+# Install / configure
+superserve install        Install the Ollama backend
+superserve pull --model   Download the model
+superserve pi-install     Write pi's models.json integration
+superserve setup          Full one-shot setup
+superserve status         Show runtime status
+superserve doctor         Check the whole setup
+```
+
+### Standalone use (no pi)
+
+`superserve chat` opens a self-contained, streaming chat session against the
+local model with conversation memory and slash commands:
+
+```
+/help    /clear    /model    /exit (or Ctrl+D)
+```
+
+For something non-interactive, `superserve ask "..."` answers a single question:
+
+```bash
+superserve up
+superserve ask "what is the best way to reverse a list in Python?"
 ```
 
 ## Where Ollama lives
