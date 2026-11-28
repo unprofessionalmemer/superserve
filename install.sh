@@ -60,6 +60,9 @@ echo
 echo "=== Writing pi integration ==="
 "${SELF_DIR}/bin/superserve" pi-install --model "${MODEL}"
 
+echo "=== Starting tool proxy ==="
+"${SELF_DIR}/bin/superserve" serve || true
+
 echo
 echo "=== Done. Sanity check ==="
 "${SELF_DIR}/bin/superserve" doctor

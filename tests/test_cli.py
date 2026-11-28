@@ -1,7 +1,7 @@
 """Basic tests for the SuperServe CLI."""
 import json
 
-from superserve.cli import DEFAULT_MODEL, OLLAMA_COMPAT_ENDPOINT
+from superserve.cli import DEFAULT_MODEL, PROXY_COMPAT_ENDPOINT
 
 
 def _run_pi_install(tmp_path):
@@ -22,7 +22,7 @@ def test_pi_install_creates_config(tmp_path):
     assert path.exists()
     data = json.loads(path.read_text())
     prov = data["providers"]["ollama"]
-    assert prov["baseUrl"] == OLLAMA_COMPAT_ENDPOINT
+    assert prov["baseUrl"] == PROXY_COMPAT_ENDPOINT
     assert prov["api"] == "openai-completions"
     assert prov["models"][0]["id"] == DEFAULT_MODEL
     assert prov["models"][0]["cost"]["input"] == 0

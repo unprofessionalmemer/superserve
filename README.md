@@ -1,15 +1,27 @@
 # SuperServe
 
-**Local, zero-cost AI-assisted coding.** SuperServe runs a DeepSeek Coder model
+**Local, zero-cost AI-assisted coding.** SuperServe runs a local coding model
 entirely on your computer and wires it into the **pi** coding agent, so you get
 AI-assisted coding without paying per-token API fees.
 
+SuperServe includes a small **tool-call proxy** that sits between pi and the
+model engine so pi can run commands and roam the filesystem.
+
 ```
-┌──────────────┐   OpenAI-compatible    ┌──────────┐   pull/serve   ┌────────────┐
-│   pi agent   │ ─────────────────────▶ │ SuperServe│ ─────────────▶ │  Ollama    │
-│  (local)     │    http://localhost:11434/v1      │                 │DeepSeek Coder│
-└──────────────┘                        └──────────┘                 └────────────┘
+┌──────────────┐  OpenAI-API   ┌──────────────┐  proxy/rewrite  ┌────────────┐
+│   pi agent   │ ───────────▶ │  SuperServe  │ ───────────────▶ │  Ollama    │
+│  (local)     │     :11435   │    proxy     │      :11434     │ local model│
+└──────────────┘              └──────────────┘                 └────────────┘
 ```
+
+## How the tool proxy helps
+
+Ollama sometimes returns a model's tool call as raw JSON inside `content`
+instead of the structured OpenAI `message.tool_calls` array that pi requires.
+When that happens pi prints the JSON as text and never runs the command. The
+SuperServe proxy buffers each response, detects the inline JSON tool call, and
+rewrites it into proper `finish_reason: "tool_calls"` streaming format so pi
+executes the tool and reads the result.
 
 ## Requirements
 
@@ -44,6 +56,8 @@ Then, inside pi:
 superserve doctor        Check the whole setup
 superserve start         Start the Ollama model server
 superserve stop          Stop the Ollama model server
+superserve serve         Start the tool-call proxy for pi (:11435)
+superserve stop-proxy    Stop the tool-call proxy
 superserve install       Install the Ollama backend
 superserve pull --model  Download the model
 superserve pi-install    Write pi's models.json integration
@@ -99,19 +113,21 @@ config:
 {
   "providers": {
     "ollama": {
-      "baseUrl": "http://localhost:11434/v1",
+      "baseUrl": "http://localhost:11435/v1",
       "api": "openai-completions",
       "apiKey": "ollama",
       "models": [
-        { "id": "deepseek-coder-v2:16b", "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } }
+        { "id": "qwen2.5-coder:7b", "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 } }
       ]
     }
   }
 }
 ```
 
-All costs are declared **0**, making it genuinely zero-cost. The dummy API key
-`ollama` is required by pi but ignored by Ollama.
+Note the `baseUrl` points at the **SuperServe proxy on port 11435**, not Ollama
+directly. The proxy rewrites inline tool calls so pi can run commands and read
+files. All costs are declared **0**, making it genuinely zero-cost. The dummy
+API key `ollama` is required by pi but ignored by Ollama.
 
 ## Development
 

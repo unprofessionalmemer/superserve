@@ -16,6 +16,11 @@ OLlama_BIN_CANDIDATES = ["ollama"]
 OLLAMA_ENDPOINT = "http://localhost:11434"
 OLLAMA_COMPAT_ENDPOINT = "http://localhost:11434/v1"
 
+# SuperServe proxy: rewrites Ollama's inline tool calls into OpenAI format so
+# pi can execute tools. pi points here instead of straight at Ollama.
+PROXY_ENDPOINT = "http://localhost:11435"
+PROXY_COMPAT_ENDPOINT = "http://localhost:11435/v1"
+
 # Where SuperServe writes its pi integration config.
 AGENT_DIR = Path(os.environ.get("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
 
@@ -67,6 +72,11 @@ def cmd_doctor(args):
         print(f"[OK]   Ollama server: running at {OLLAMA_ENDPOINT}")
     else:
         print(f"[MISS] Ollama server is not running. Run `superserve start`.")
+
+    if is_proxy_running():
+        print(f"[OK]   tool proxy: running at {PROXY_ENDPOINT}")
+    else:
+        print(f"[MISS] tool proxy is not running. Run `superserve serve`.")
 
     if running:
         models = list_models()
@@ -188,6 +198,9 @@ def cmd_setup(args):
 
     cmd_pi_install(args)
 
+    print("\nStarting tool proxy ...")
+    cmd_serve(args)
+
     print("\n=== Quick test ===")
     cmd_chat(args)
     print("\nSetup complete. Run `superserve status` to verify, then use pi.")
@@ -202,7 +215,7 @@ def cmd_pi_install(args):
         "$schema": "https://pi.dev/schemas/models.schema.json",
         "providers": {
             "ollama": {
-                "baseUrl": OLLAMA_COMPAT_ENDPOINT,
+                "baseUrl": PROXY_COMPAT_ENDPOINT,
                 "api": "openai-completions",
                 "apiKey": "ollama",
                 "models": [
@@ -259,10 +272,52 @@ def cmd_status(args):
     else:
         print("Server: not running")
 
+    if is_proxy_running():
+        print(f"Proxy: running at {PROXY_ENDPOINT}")
+    else:
+        print(f"Proxy: not running (run `superserve serve`)")
+
     if (AGENT_DIR / "models.json").exists() and "ollama" in (AGENT_DIR / "models.json").read_text():
         print("pi integration: installed")
     else:
         print("pi integration: not installed")
+
+
+def is_proxy_running():
+    """Return True if the SuperServe proxy is listening on PROXY_ENDPOINT."""
+    try:
+        import urllib.request as u
+        with u.urlopen(f"{PROXY_ENDPOINT}/v1/models", timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def cmd_serve(args):
+    """Start the SuperServe proxy (rewrites tool calls for pi)."""
+    print(f"Starting SuperServe proxy at {PROXY_ENDPOINT} (-> {OLLAMA_ENDPOINT}) ...")
+    if is_proxy_running():
+        print("SuperServe proxy is already running.")
+        return
+    # Launch in background using the same python interpreter.
+    import sys as _sys
+    script = Path(__file__).resolve().parent / "proxy.py"
+    subprocess.Popen(
+        [_sys.executable, str(script), "--port", "11435", "--upstream", OLLAMA_ENDPOINT],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(30):
+        if is_proxy_running():
+            print(f"SuperServe proxy running at {PROXY_ENDPOINT}")
+            return
+        time.sleep(1)
+    print("SuperServe proxy did not start within 30s; check logs.")
+
+
+def cmd_stop_proxy(args):
+    """Stop the SuperServe proxy process."""
+    print("Stopping SuperServe proxy ...")
+    _run(["pkill", "-f", "superserve/proxy.py"], capture=True, check=False)
 
 
 def cmd_chat(args):
@@ -312,6 +367,11 @@ def main(argv=None):
     p_status.add_argument("--model", default=DEFAULT_MODEL)
     p_status.set_defaults(func=cmd_status)
 
+    p_serve = sub.add_parser("serve", help="Start the tool-call proxy for pi.")
+    p_serve.set_defaults(func=cmd_serve)
+
+    sub.add_parser("stop-proxy", help="Stop the tool-call proxy.")
+
     p_chat = sub.add_parser("chat", help="Interactive chat (raw test).")
     p_chat.add_argument("--model", default=DEFAULT_MODEL)
     p_chat.set_defaults(func=cmd_chat)
@@ -327,6 +387,8 @@ def main(argv=None):
         "pi-install": cmd_pi_install,
         "setup": cmd_setup,
         "status": cmd_status,
+        "serve": cmd_serve,
+        "stop-proxy": cmd_stop_proxy,
         "chat": cmd_chat,
         "doctor": cmd_doctor,
     }
