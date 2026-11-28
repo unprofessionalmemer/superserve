@@ -4,3 +4,6 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+
+# User-local Ollama binary (large ~1.7GB) — not reproducible in git.
+.ollama/

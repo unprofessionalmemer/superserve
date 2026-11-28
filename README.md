@@ -13,7 +13,7 @@ AI-assisted coding without paying per-token API fees.
 
 ## Requirements
 
-- **Ollama** (installed automatically by `install.sh`, or manually)
+- **Ollama** (installed automatically, or manually)
 - A GPU or CPU with enough resources for the model (see below)
 - **pi** coding agent
 
@@ -22,13 +22,14 @@ AI-assisted coding without paying per-token API fees.
 ```bash
 cd ~/.SuperServe
 
-# 1. One-shot: installs Ollama, pulls the model, and configures pi:
+# 1. One-shot: starts backend, pulls the model, and configures pi:
 ./bin/superserve setup
 
 # or separately:
-./bin/superserve doctor      # health check
+./bin/superserve start       # start the Ollama server
 ./bin/superserve pull        # download the model
 ./bin/superserve pi-install  # write pi's models.json
+./bin/superserve doctor      # health check
 ```
 
 Then, inside pi:
@@ -50,6 +51,19 @@ superserve setup         Full one-shot setup
 superserve status        Show runtime status
 superserve chat          Interactive chat (raw test)
 ```
+
+## Where Ollama lives
+
+If installation via the official script fails (usually because `sudo`/
+a root terminal is unavailable), SuperServe installs Ollama **user-locally**
+under this project, with the binary at:
+
+```text
+~/.SuperServe/.ollama/bin/ollama
+```
+
+The CLI auto-detects this location, so `superserve start`/`status`/`doctor`
+work whether Ollama is on your `PATH` or only in the project directory.
 
 ## Choosing a model
 

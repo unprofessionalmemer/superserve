@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import __version__
 
-DEFAULT_MODEL = "deepseek-coder-v2:16b"
+DEFAULT_MODEL = "deepseek-coder-v2:lite"
 OLlama_BIN_CANDIDATES = ["ollama"]
 OLLAMA_ENDPOINT = "http://localhost:11434"
 OLLAMA_COMPAT_ENDPOINT = "http://localhost:11434/v1"
@@ -19,17 +19,31 @@ OLLAMA_COMPAT_ENDPOINT = "http://localhost:11434/v1"
 # Where SuperServe writes its pi integration config.
 AGENT_DIR = Path(os.environ.get("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
 
+# User-local installation directory for Ollama (set up when no sudo is available).
+LOCAL_OLlama_DIR = Path(__file__).resolve().parent.parent / ".ollama"
+
 
 def _which(cmd):
     return shutil.which(cmd)
 
 
+def _ollama_bin():
+    """Return the path to the ollama binary, preferring the user-local copy."""
+    local = LOCAL_OLlama_DIR / "bin" / "ollama"
+    if local.is_file():
+        return str(local)
+    return _which("ollama") or "ollama"
+
+
 def _run(args, capture=False, check=True):
+    # Substitute a properly-resolved ollama path if the first arg is 'ollama'.
+    if args and args[0] == "ollama":
+        args = [(_ollama_bin() if _ollama_bin() else "ollama")] + args[1:]
     print(f"  $ {' '.join(args)}")
     try:
         if capture:
-            return subprocess.run(args, capture_output=True, text=True)
-        return subprocess.run(args, check=check)
+            return subprocess.run(args, capture_output=True, text=True, env={**os.environ, "OLLAMA_HOST": OLLAMA_ENDPOINT})
+        return subprocess.run(args, check=check, env={**os.environ, "OLLAMA_HOST": OLLAMA_ENDPOINT})
     except FileNotFoundError:
         print(f"  [ERROR] '{args[0]}' not found on PATH. Is the backend installed?")
         print("          Run `superserve install` first.")
@@ -40,9 +54,11 @@ def cmd_doctor(args):
     """Check that all required pieces are present."""
     print("=== SuperServe doctor ===")
 
-    ollama = _which("ollama")
-    if ollama:
+    ollama = _ollama_bin()
+    if ollama and ollama != "ollama":
         print(f"[OK]   Ollama: {ollama}")
+    elif _which("ollama"):
+        print(f"[OK]   Ollama: {_which('ollama')}")
     else:
         print("[MISS] Ollama is not installed. Run `superserve install` (or `ollama install`).")
 
@@ -68,7 +84,7 @@ def cmd_doctor(args):
 
 def is_ollama_running():
     """Determine whether the local Ollama server is up."""
-    if not _which("ollama"):
+    if not cmd_instance_has_ollama():
         return False
     # `ollama list` hits the local server and fails if it's down.
     result = _run(["ollama", "list"], capture=True, check=False)
@@ -90,10 +106,19 @@ def list_models():
 
 
 def cmd_start(args):
-    """Start the Ollama server (the model runtime)."""
+    """Start the Ollama server (the model runtime) in the background."""
     print(f"Starting Ollama server at {OLLAMA_ENDPOINT} ...")
-    # Ollama's CLI starts the daemon in the background when run normally.
-    _run(["ollama", "serve"], check=False)
+    if is_ollama_running():
+        print("Ollama server is already running.")
+        return
+    subprocess.Popen([_ollama_bin(), "serve"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(30):
+        if is_ollama_running():
+            print(f"Ollama server is running at {OLLAMA_ENDPOINT}")
+            return
+        time.sleep(1)
+    print("Ollama server did not start within 30s; check the logs.")
 
 
 def cmd_stop(args):
@@ -104,10 +129,15 @@ def cmd_stop(args):
         _run(["pkill", "-f", pat], capture=True, check=False)
 
 
+def cmd_instance_has_ollama():
+    """True if an usable ollama binary exists (PATH or user-local)."""
+    return (_ollama_bin() != "ollama") or _which("ollama") is not None
+
+
 def cmd_install(args):
     """Install the Ollama backend if missing."""
-    if _which("ollama"):
-        print("Ollama is already installed.")
+    if cmd_instance_has_ollama():
+        print(f"Ollama is already installed ({_ollama_bin()}).")
         return
 
     platform = sys.platform
@@ -136,12 +166,12 @@ def cmd_setup(args):
     model = args.model or DEFAULT_MODEL
     print("=== SuperServe setup ===")
 
-    if not _which("ollama"):
+    if not cmd_instance_has_ollama():
         cmd_install(args)
 
     if not is_ollama_running():
         print("Starting Ollama server ...")
-        subprocess.Popen(["ollama", "serve"],
+        subprocess.Popen([_ollama_bin(), "serve"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # Give the server time to come up.
         for _ in range(30):
@@ -217,8 +247,8 @@ def cmd_status(args):
     print("=== SuperServe status ===")
     print(f"Model (default): {model}")
 
-    if _which("ollama"):
-        print(f"Ollama: installed at {_which('ollama')}")
+    if cmd_instance_has_ollama():
+        print(f"Ollama: installed at {_ollama_bin()}")
     else:
         print("Ollama: NOT installed")
 

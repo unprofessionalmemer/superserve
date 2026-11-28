@@ -1,41 +1,70 @@
 #!/usr/bin/env bash
-# SuperServe installer: installs Ollama (if needed), the DeepSeek Coder model,
-# and completes the pi integration.
+# SuperServe installer: ensures Ollama + the DeepSeek Coder model are present,
+# starts the server, pulls the model, and configures pi.
 #
-#   ./install.sh                 # default model deepseek-coder-v2:16b
-#   MODEL=deepseek-coder-v2:lite ./install.sh
+# Usage:
+#   ./install.sh                  # default model deepseek-coder-v2:lite
+#   MODEL=deepseek-coder-v2:16b ./install.sh
+#
+# Ollama is installed user-locally under ~/.SuperServe/.ollama so it works
+# without a root/sudo terminal.
 set -euo pipefail
 
-MODEL="${MODEL:-deepseek-coder-v2:16b}"
+MODEL="${MODEL:-deepseek-coder-v2:lite}"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOCAL_BIN="${SELF_DIR}/.ollama/bin/ollama"
 
 echo "=== SuperServe installer ==="
 echo "Model: ${MODEL}"
+echo "Project dir: ${SELF_DIR}"
 
-if ! command -v ollama >/dev/null 2>&1; then
-  echo "Installing Ollama..."
-  curl -fsSL https://ollama.com/install.sh | sh
-else
-  echo "Ollama already installed ($(ollama --version))."
-fi
+ensure_ollama() {
+  if [[ -x "${LOCAL_BIN}" ]]; then
+    echo "Ollama already present at ${LOCAL_BIN}"
+    return
+  fi
+  if command -v ollama >/dev/null 2>&1; then
+    echo "Ollama already on PATH ($(ollama --version))."
+    return
+  fi
+
+  echo "Ollama not found. Installing user-locally..."
+  mkdir -p "${SELF_DIR}/.ollama"
+  local url
+  # Discover the latest release tag from the GitHub API.
+  url="https://api.github.com/repos/ollama/ollama/releases/latest"
+  local tag
+  tag="$(curl -sSL "${url}" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
+  if [[ -z "${tag}" ]]; then
+    tag="v0.40.19"
+  fi
+  echo "Downloading ollama ${tag} (~1.7GB)..."
+  curl -fsSL -o /tmp/ollama.tar.zst \
+    "https://github.com/ollama/ollama/releases/download/${tag}/ollama-linux-amd64.tar.zst"
+  zstd -d -f /tmp/ollama.tar.zst -o /tmp/ollama.tar
+  tar -xf /tmp/ollama.tar -C "${SELF_DIR}/.ollama"
+  rm -f /tmp/ollama.tar /tmp/ollama.tar.zst
+  echo "Installed Ollama at ${LOCAL_BIN}"
+}
+
+ensure_ollama
 
 echo "Starting Ollama server..."
-ollama serve >/dev/null 2>&1 &
+"${LOCAL_BIN}" serve >/dev/null 2>&1 &
 sleep 2
 
 echo "Pulling model ${MODEL}..."
-ollama pull "${MODEL}"
-
-echo "Installing the superserve command into the PATH..."
-mkdir -p /tmp/superserve-bin
-ln -sf "${SELF_DIR}/bin/superserve" "/tmp/superserve-bin/superserve"
+"${LOCAL_BIN}" pull "${MODEL}"
 
 echo
-echo "=== Done. Quick sanity check ==="
+echo "=== Writing pi integration ==="
+"${SELF_DIR}/bin/superserve" pi-install --model "${MODEL}"
+
+echo
+echo "=== Done. Sanity check ==="
 "${SELF_DIR}/bin/superserve" doctor
 
 echo
 echo "Next steps:"
-echo "  1. Add ${SELF_DIR}/bin to your PATH (or run ${SELF_DIR}/bin/superserve)."
-echo "  2. Run: superserve pi-install"
-echo "  3. In pi: /reload, then /model to pick the SuperServe model."
+echo "  1. In pi: run /reload, then /model to select the SuperServe model."
+echo "  2. Or run: ${SELF_DIR}/bin/superserve chat  (raw local test)"
