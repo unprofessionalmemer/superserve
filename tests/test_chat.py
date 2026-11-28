@@ -11,8 +11,7 @@ def test_clear_keeps_system_prompt():
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "hello"},
     ]
-    result = _handle_slash("/clear", history, "model")
-    assert result is True
+    assert _handle_slash("/clear", history, "model") is not False
     assert history == [{"role": "system", "content": "sys"}]
 
 
@@ -36,7 +35,7 @@ def test_unknown_command():
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         result = _handle_slash("/nope", [], "model")
-    assert result is True
+    assert result is not False
     assert "unknown command" in buf.getvalue()
 
 

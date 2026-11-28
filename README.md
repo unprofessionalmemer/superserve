@@ -74,18 +74,22 @@ superserve doctor         Check the whole setup
 
 ### Standalone use (no pi)
 
-`superserve chat` opens a self-contained, streaming chat session against the
-local model with conversation memory and slash commands:
+`superserve chat` is a **full coding agent**, not just a chat. It talks to the
+local model with a tool set — `bash`, `read`, `write`, `ls` — so it can run
+commands, browse and edit the filesystem, and answer in text, exactly like pi
+but without pi involved. It keeps conversation memory and slash commands:
 
 ```
 /help    /clear    /model    /exit (or Ctrl+D)
 ```
 
-For something non-interactive, `superserve ask "..."` answers a single question:
+For something non-interactive, `superserve ask "..."` runs one agentic turn and
+prints the answer:
 
 ```bash
 superserve up
-superserve ask "what is the best way to reverse a list in Python?"
+superserve ask "run ls in my home dir and tell me what's there"
+superserve ask "create a file hello.py and write a hello-world program to it"
 ```
 
 ## Where Ollama lives
