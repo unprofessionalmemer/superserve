@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "superserve"
+version = "0.1.0"
+description = "Local zero-cost AI coding assistant (DeepSeek Coder via Ollama, with pi integration)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+
+[project.scripts]
+superserve = "superserve.cli:main"
+
+[tool.setuptools]
+packages = ["superserve"]
