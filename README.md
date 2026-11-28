@@ -32,16 +32,11 @@ executes the tool and reads the result.
 ## Quick start
 
 ```bash
-cd ~/.SuperServe
-
-# 1. One-shot: starts backend, pulls the model, and configures pi:
-./bin/superserve setup
-
-# or separately:
-./bin/superserve start       # start the Ollama server
-./bin/superserve pull        # download the model
-./bin/superserve pi-install  # write pi's models.json
-./bin/superserve doctor      # health check
+# superserve is on your PATH, so you can run it from any directory
+superserve up          # start the backend + proxy
+superserve chat        # start a standalone chat
+superserve ask "..."   # one-shot question
+superserve doctor      # health check
 ```
 
 Then, inside pi:
@@ -105,6 +100,10 @@ under this project, with the binary at:
 
 The CLI auto-detects this location, so `superserve start`/`status`/`doctor`
 work whether Ollama is on your `PATH` or only in the project directory.
+
+The `superserve` command itself is linked into `~/.local/bin` (which is on
+`PATH`), so it can be run from any directory. `superserve pi-install` recreates
+that link automatically.
 
 Small local models can be over-eager to call tools, turning a simple text question
 into an unexpected command or file write. To keep the behavior sane, SuperServe

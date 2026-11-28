@@ -60,6 +60,11 @@ echo
 echo "=== Writing pi integration ==="
 "${SELF_DIR}/bin/superserve" pi-install --model "${MODEL}"
 
+echo "=== Making superserve available everywhere ==="
+mkdir -p "${HOME}/.local/bin"
+ln -sf "${SELF_DIR}/bin/superserve" "${HOME}/.local/bin/superserve"
+echo "Linked superserve into ${HOME}/.local/bin"
+
 echo "=== Starting tool proxy ==="
 "${SELF_DIR}/bin/superserve" serve || true
 

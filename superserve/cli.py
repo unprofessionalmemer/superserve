@@ -268,7 +268,31 @@ def cmd_pi_install(args):
     pi_config.write_text(json.dumps(existing, indent=2) + "\n")
     print(f"Wrote pi integration to {pi_config}")
     _ensure_user_instructions()
+    _ensure_global_command()
     print("Reload models in pi with `/reload` or restart pi, then `/model`.")
+
+
+def _ensure_global_command():
+    """Symlink the superserve launcher into a user-local bin dir on PATH so it
+    can be run from any working directory, not just the project folder."""
+    import shutil as _shutil
+    this = Path(__file__).resolve().parent.parent / "bin" / "superserve"
+    if not this.is_file():
+        return
+    for bindir in (Path.home() / ".local" / "bin", Path("/usr/local/bin")):
+        try:
+            target = bindir / "superserve"
+            bindir.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and not target.is_symlink():
+                continue  # user has a real binary there; don't clobber
+            if not target.exists():
+                target.symlink_to(this)
+                print(f"Linked superserve into {target}")
+                return
+            if target.is_symlink() and os.path.realpath(target) == os.path.realpath(this):
+                return  # already linked here
+        except OSError:
+            continue
 
 
 USER_INSTRUCTIONS = """# Sensible tool use for local/assistive models

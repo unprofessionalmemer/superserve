@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Executable shim for SuperServe so it runs without a pip install."""
+"""Executable shim for SuperServe so it runs without a pip install.
+Works from any working directory, including via a symlink on PATH."""
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Resolve symlinks so this shim works when linked into a bin dir like
+# ~/.local/bin/superserve (__file__ would otherwise point at the link target's
+# directory, not the real project root).
+here = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(here, ".."))
 
 from superserve.cli import main  # noqa: E402
 
