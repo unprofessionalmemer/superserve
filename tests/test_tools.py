@@ -112,3 +112,10 @@ def test_all_inline_tool_calls_concatenated_and_fenced():
     calls = _all_inline_tool_calls(text)
     names = [n for n, _ in calls]
     assert "bash" in names and "ls" in names
+
+
+def test_build_system_injects_home():
+    from superserve.chat import build_system
+    s = build_system(home="/fake/home", cwd="/fake/work")
+    assert "/fake/home" in s
+    assert "/fake/work" in s

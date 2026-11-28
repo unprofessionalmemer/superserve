@@ -31,6 +31,25 @@ DEFAULT_SYSTEM = (
     "briefly summarize what you did. Keep responses concise."
 )
 
+
+def build_system(home=None, cwd=None):
+    """Build the system prompt with the real home and working directory so the
+    model stops guessing paths like /home/user. Pass explicit values in tests."""
+    import os as _os
+    home = home if home is not None else _os.path.expanduser("~")
+    cwd = cwd if cwd is not None else _os.getcwd()
+    return (
+        "You are SuperServe, a helpful local AI coding assistant running entirely on "
+        "this computer. You have tools to run shell commands and read/write files. "
+        f"The user's home directory is \"{home}\" and the current working directory "
+        f"is \"{cwd}\". When a path does not start with / or ~, assume it is relative "
+        "to the working directory; if the user names a directory like 'Documents' "
+        f"without a path, it usually means \"{home}/Documents\". "
+        "Use tools when the user asks you to inspect or modify code, files, or the "
+        "system. For ordinary questions, answer directly in text. After using a tool, "
+        "briefly summarize what you did. Keep responses concise."
+    )
+
 # Reuse the proxy's detection of inline JSON tool calls, which Ollama sometimes
 # emits in `content` instead of the structured `tool_calls` field.
 from .proxy import looks_like_tool_call, parse_tool_call  # noqa: E402
@@ -230,11 +249,12 @@ def agent_turn(host, model, history):
     return None  # hit the turn cap
 
 
-def chat_loop(model, host=DEFAULT_HOST, system=DEFAULT_SYSTEM):
+def chat_loop(model, host=DEFAULT_HOST, system=None):
     """Run the interactive agent REPL."""
     history = []
-    if system:
-        history.append({"role": "system", "content": system})
+    effective_system = system if system is not None else build_system()
+    if effective_system:
+        history.append({"role": "system", "content": effective_system})
 
     print()
     p, r = _c(GREEN + BOLD)
@@ -303,11 +323,12 @@ def _handle_slash(cmd, history, model):
     print(f"  unknown command {cmd!r} (try /help)")
 
 
-def ask_once(model, prompt, host=DEFAULT_HOST, system=DEFAULT_SYSTEM):
+def ask_once(model, prompt, host=DEFAULT_HOST, system=None):
     """One-shot query with tools enabled: print the final answer to stdout."""
     history = []
-    if system:
-        history.append({"role": "system", "content": system})
+    effective_system = system if system is not None else build_system()
+    if effective_system:
+        history.append({"role": "system", "content": effective_system})
     history.append({"role": "user", "content": prompt})
     reply = agent_turn(host, model, history)
     print(reply or "")
