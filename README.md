@@ -79,6 +79,16 @@ under this project, with the binary at:
 The CLI auto-detects this location, so `superserve start`/`status`/`doctor`
 work whether Ollama is on your `PATH` or only in the project directory.
 
+Small local models can be over-eager to call tools, turning a simple text question
+into an unexpected command or file write. To keep the behavior sane, SuperServe
+ships a project instruction at `.pi/APPEND_SYSTEM.md` that steers the model to
+answer normal questions in text and only use tools when the task truly needs to
+inspect or change files, code, or the system.
+
+For SuperServe to work that way in any working directory, the same guidance is
+also written to your user-level pi config at `~/.pi/agent/APPEND_SYSTEM.md`.
+(pi reads that file when it starts; run `/reload` or restart pi after adding it.)
+
 ## Choosing a model
 
 SuperServe defaults to **`qwen2.5-coder:14b`** because it supports the **tool calls** that pi needs for agentic coding

@@ -251,7 +251,33 @@ def cmd_pi_install(args):
     pi_config.parent.mkdir(parents=True, exist_ok=True)
     pi_config.write_text(json.dumps(existing, indent=2) + "\n")
     print(f"Wrote pi integration to {pi_config}")
+    _ensure_user_instructions()
     print("Reload models in pi with `/reload` or restart pi, then `/model`.")
+
+
+USER_INSTRUCTIONS = """# Sensible tool use for local/assistive models
+
+Aim for the most helpful, least intrusive response:
+
+- **Answer normal questions directly in text.** Explain, summarize, and converse in
+  plain prose. Do not reach for a tool unless it genuinely helps answer the question.
+- **Only use tools (`bash`, `read`, `write`, `edit`, `grep`/`find`/`ls`) when the
+  task truly requires inspecting or changing code, files, or the system.** Do not
+  create files or run unnecessary commands when a direct text answer is sufficient.
+- If asked to "write a joke", "explain concept X", or produce a code snippet, output
+  it inline in the chat rather than creating a file.
+- When a tool is used, briefly summarize the result in text afterward.
+"""
+
+
+def _ensure_user_instructions():
+    """Write user-level APPEND_SYSTEM.md so SuperServe behaves well in any dir."""
+    target = AGENT_DIR / "APPEND_SYSTEM.md"
+    if target.exists():
+        return  # keep whatever the user already configured
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(USER_INSTRUCTIONS)
+    print(f"Wrote user instructions to {target}")
 
 
 def cmd_status(args):
