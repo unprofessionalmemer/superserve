@@ -124,7 +124,8 @@ def _sse_events(resp):
 
 
 # Keys that open an inline JSON tool call, e.g. {"name": "bash", "arguments": ...}
-_TOOL_KEYS = ("name", "arguments", "parameters", "args")
+_TOOL_KEYS = ("name", "arguments", "parameters", "args",
+              "questions")  # a bare ask_user call, see _bare_tool_call
 
 
 def _tool_call_start(held):
@@ -443,6 +444,29 @@ def _new_call_id():
     return f"call_{uuid.uuid4().hex[:12]}"
 
 
+def _bare_tool_call(text):
+    """Recognize a tool call written as just its arguments.
+
+    Models sometimes print an ask_user call as {"questions": [...]} instead
+    of {"name": "ask_user", "arguments": {...}}. Only that exact shape counts
+    (an object holding nothing but a list of question entries), so ordinary
+    JSON in an answer is still shown as text. Returns (name, args_json) or None."""
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or set(obj) != {"questions"}:
+        return None
+    questions = obj["questions"]
+    if not isinstance(questions, list) or not questions:
+        return None
+    for q in questions:
+        if not (isinstance(q, dict) and isinstance(q.get("question"), str)
+                and isinstance(q.get("options", []), list)):
+            return None
+    return "ask_user", json.dumps(obj)
+
+
 def _all_inline_tool_calls(text):
     """Return a list of (name, args_json) for every {...} JSON tool call in text.
 
@@ -471,6 +495,10 @@ def _all_inline_tool_calls(text):
                 calls.append(parse_tool_call(candidate))
             except Exception:
                 pass
+        else:
+            bare = _bare_tool_call(candidate)
+            if bare:
+                calls.append(bare)
         rest = rest[end + 1 :]
         start = rest.find("{")
     return calls

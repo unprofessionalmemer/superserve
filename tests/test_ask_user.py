@@ -157,3 +157,50 @@ def test_inline_rejects_bad_numbers_and_can_cancel():
     assert answers is None
     assert "pick a number from 1 to 2" in out
     assert "this question takes one answer" in out
+
+
+# ---- a call written as just its arguments ----
+
+BARE = ('{ "questions": [ { "header": "Language", "question": "Which language?", '
+        '"options": [ {"label": "Python"}, {"label": "Java"} ] } ] }')
+
+
+def test_bare_questions_object_is_treated_as_ask_user():
+    shown = []
+    replies = [_sse({"choices": [{"delta": {"content": "Sure! Here's a question for you:\n\n"}}]},
+                    {"choices": [{"delta": {"content": BARE[:20]}}]},
+                    {"choices": [{"delta": {"content": BARE[20:]}}]}),
+               _text("Python it is.")]
+    asked = []
+    history = [{"role": "user", "content": "ask me a question"}]
+
+    class Out:
+        def text(self, frag): shown.append(frag)
+        def wait(self, label="thinking"): pass
+        def line(self, *a, **k): pass
+        def tool_call(self, *a): pass
+        def tool_result(self, *a): pass
+        def declined(self): pass
+
+    with mock.patch.object(chat, "_open", lambda url, payload: replies.pop(0)):
+        reply = chat.agent_turn("http://h", "m", history, out=Out(),
+                                ask=lambda qs: asked.append(qs) or [{"selected": ["Python"], "own": ""}])
+    assert asked and asked[0][0]["header"] == "Language"
+    assert "questions" not in "".join(shown)          # the JSON never reached the screen
+    assert "Sure! Here's a question" in "".join(shown)
+    assert reply == "Python it is."
+
+
+def test_fenced_bare_questions_object_too():
+    assert chat._all_inline_tool_calls("```json\n" + BARE + "\n```")[0][0] == "ask_user"
+
+
+def test_ordinary_json_is_not_mistaken_for_questions():
+    for text in ['{"questions": 3}',
+                 '{"questions": [{"q": "a"}]}',
+                 '{"questions": [{"question": "a"}], "answers": [1]}',
+                 '{"quiz": {"questions": [{"question": "a"}]}}']:
+        assert chat._all_inline_tool_calls(text) == [], text
+    resp = {"choices": [{"message": {"role": "assistant",
+                                     "content": 'Example: {"questions": 3}'}}]}
+    assert chat._extract_tool_calls(resp) == []
