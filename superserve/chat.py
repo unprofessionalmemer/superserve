@@ -78,14 +78,32 @@ def _c(*codes):
     return ("".join(codes), RESET)
 
 
-def _make_request(model, messages, tools_enabled, stream=True):
-    """Build the request payload sent to Ollama's OpenAI-compatible API."""
+def _make_request(model, messages, tools_enabled, stream=True, allowed=None, extra=()):
+    """Build the request payload sent to Ollama's OpenAI-compatible API.
+    `allowed` limits the tools offered (by name); `extra` adds definitions."""
     payload = {"model": model, "messages": messages, "stream": stream}
     if stream:
         payload["stream_options"] = {"include_usage": True}  # token counts + timings
     if tools_enabled:
-        payload["tools"] = tools.get_tool_definitions()
+        defs = list(tools.get_tool_definitions()) + list(extra)
+        if allowed is not None:
+            defs = [d for d in defs if d["function"]["name"] in allowed]
+        if defs:
+            payload["tools"] = defs
     return payload
+
+
+# Who is asking for an approval right now ("helper 2 (worker)"), so the
+# approval prompt can say so. Set per thread by accelerated generation.
+_requester = threading.local()
+
+
+def set_requester(label):
+    _requester.label = label
+
+
+def requester():
+    return getattr(_requester, "label", None)
 
 
 def _open(url, payload):
@@ -688,7 +706,7 @@ class _Renderer:
 
 
 def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None,
-               ask=None):
+               ask=None, allowed_tools=None, delegate=None):
     """Run one full agent cycle: model -> (tool loop) -> final text.
 
     Streams the model's text to `out` (a _Renderer) as it is generated, and
@@ -706,7 +724,15 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
 
     `ask(questions)` puts ask_user questions to the user and returns one
     {"selected": [...], "own": str} per question, or None if they closed the
-    questions. Without it the model is told it can't ask right now."""
+    questions. Without it the model is told it can't ask right now.
+
+    `allowed_tools` (names) limits which tools the model gets and may use.
+    `delegate`, when given, offers the accelgen tool: it is an object with
+    definition() and run(args, out, cancel) -> (ok, output)."""
+    extra = [delegate.definition()] if delegate is not None else []
+    known = {d["function"]["name"] for d in tools.get_tool_definitions() + extra}
+    if allowed_tools is not None:
+        known &= set(allowed_tools)
     on_text = out.text if out else None
     on_hold = (lambda: out.wait("preparing a tool call")) if out else None
     on_progress = getattr(out, "progress", None)
@@ -717,8 +743,8 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
         if out:
             out.wait("thinking")
         response = _stream_chat(f"{host}/v1/chat/completions",
-                                _make_request(model, history, True), on_text, on_hold,
-                                on_progress, cancel)
+                                _make_request(model, history, True, allowed=known, extra=extra),
+                                on_text, on_hold, on_progress, cancel)
         turn = merge_stats(turn, response.get("_stats") or {})
         if stats is not None:
             stats.clear()
@@ -750,8 +776,23 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
             )
             if cancel:
                 cancel.check()
+            if name not in known:
+                output = (f"Error: the {name} tool isn't available here. "
+                          f"Available tools: {', '.join(sorted(known)) or 'none'}.")
+                if out:
+                    out.tool_result(name, False, output)
+                history.append({"role": "tool", "tool_call_id": call_id, "content": output})
+                continue
             if name == "ask_user":
                 ok, output = _ask_user(args, ask, out)
+                history.append({"role": "tool", "tool_call_id": call_id, "content": output})
+                continue
+            if delegate is not None and name == delegate.name:
+                if out:
+                    out.wait("helpers working")
+                ok, output = delegate.run(args, out, cancel)
+                if out:
+                    out.tool_result(name, ok, output)
                 history.append({"role": "tool", "tool_call_id": call_id, "content": output})
                 continue
             if confirm is None or confirm(name, args):
@@ -787,9 +828,14 @@ class ChatSession:
     id it is saved under."""
 
     def __init__(self, model, host=DEFAULT_HOST, auto_approve=False, system=None,
-                 confirm=None, cwd=None, ask=None):
+                 confirm=None, cwd=None, ask=None, profile=None):
         import os
+        from . import accel, config
         self.ask = ask
+        self.profile = profile or config.get("accel")
+        if self.profile not in accel.PROFILES:
+            self.profile = "regular"
+        self.project_agents = False  # load .superserve/agents only when asked (/accel project)
         self.model = model
         self.host = host
         self.cwd = cwd or os.getcwd()
@@ -803,23 +849,81 @@ class ChatSession:
         from . import config
         self.history[:] = [{"role": "system", "content": self.system}] if self.system else []
         self.id = config.new_session_id()
+        self.sync_system()
+
+    def sync_system(self):
+        """Keep the system prompt's note about helpers in step with the profile."""
+        from . import accel
+        if not self.history or self.history[0].get("role") != "system" or not self.system:
+            return
+        text = self.system
+        if accel.is_active(self.profile):
+            prof = accel.profile(self.profile)
+            text += (
+                " Accelerated generation is on: the accelgen tool hands work to helper "
+                f"agents on a fast model, {prof['parallel']} at a time. Use it when a task "
+                "splits into independent parts (several files or modules), to explore an "
+                "unfamiliar codebase before changing it, or to review a change; give each "
+                "helper a complete, self-contained task, since helpers don't see this "
+                "conversation. Do small, quick things yourself. After helpers finish, "
+                "check their results and tell the user what was done.")
+        self.history[0]["content"] = text
+
+    def set_profile(self, name):
+        from . import accel
+        if name not in accel.PROFILES:
+            raise ValueError(name)
+        self.profile = name
+        self.sync_system()
 
     def load(self, record):
         """Continue a saved session (its system prompt is rebuilt for here)."""
+        from . import accel
         self.reset()
         self.history.extend(record.get("messages", []))
         self.id = record["id"]
+        if record.get("accel") in accel.PROFILES:
+            self.profile = record["accel"]
+        self.sync_system()
 
     def save(self):
         from . import config
         try:
-            config.save_session(self.id, self.model, self.cwd, self.history)
+            config.save_session(self.id, self.model, self.cwd, self.history,
+                                extra={"accel": self.profile})
         except OSError:
             pass  # saving is best-effort; never break the chat over it
 
     @property
+    def delegate(self):
+        """The accelgen tool for agent_turn, or None when helpers are off."""
+        from . import accel
+        if not accel.is_active(self.profile):
+            return None
+        return _Delegate(self)
+
+    @property
     def auto_approve(self):
         return bool(getattr(self.confirm, "state", {}).get("allow_all"))
+
+
+class _Delegate:
+    """Offers the accelgen tool to agent_turn for one chat session."""
+
+    def __init__(self, session):
+        from . import accel
+        self.session = session
+        self.name = accel.TOOL_NAME
+
+    def definition(self):
+        from . import accel
+        return accel.tool_definition(
+            self.session.profile,
+            accel.discover_agents(self.session.cwd, self.session.project_agents))
+
+    def run(self, args, out, cancel):
+        from . import accel
+        return accel.run_tool(args, self.session, out, cancel)
 
 
 def _out(text=""):
@@ -884,6 +988,9 @@ def _handle_slash(cmd, session, say=None):
         else:
             say("  auto-approve off: you will be asked before commands and file changes")
         return
+    if c == "/accel":
+        _accel_command(session, rest, say)
+        return
     if c == "/sessions":
         from . import config
         found = config.list_sessions(limit=15)
@@ -915,6 +1022,51 @@ def _handle_slash(cmd, session, say=None):
         say(f"  resumed [bold]{record.get('title', '')}[/] [dim]({turns} messages)[/]")
         return
     say(f"  unknown command {cmd!r} [dim](try /help)[/]")
+
+
+def _accel_command(session, rest, say):
+    from . import accel
+    from rich.markup import escape
+    sub = rest[0].lower() if rest else ""
+    if sub in accel.PROFILES:
+        session.set_profile(sub)
+        prof = accel.profile(sub)
+        color = prof["color"]
+        if accel.is_active(sub):
+            say(f"  [bold {color}]⚡ {sub}[/]: {escape(prof['description'])} "
+                f"[dim](helpers run on {escape(accel.helper_model())})[/]")
+            say("  [dim]the agent can now hand work to helpers; the main model is unloaded "
+                "while they run and loads again afterwards[/]")
+        else:
+            say(f"  [bold {color}]regular[/]: helpers off")
+        say(f"  [dim]for this chat; make it the default with: superserve config set accel {sub}[/]")
+        return
+    if sub == "workflows":
+        say("  [bold]workflows[/] [dim](phases run in order, steps in a phase in parallel)[/]")
+        for line in accel.workflow_lines(session.profile):
+            say(escape(line))
+        return
+    if sub == "project":
+        session.project_agents = not session.project_agents
+        where = accel.project_agents_dir(session.cwd)
+        if session.project_agents:
+            say(f"  project agents on: [dim]{escape(str(where)) if where else 'no .superserve/agents folder found'}[/]")
+            say("  [yellow]these prompts come from the project's files; only use this in "
+                "projects you trust[/]")
+        else:
+            say("  project agents off")
+        return
+    if sub and sub not in ("status", "agents"):
+        say(f"  [red]unknown option {escape(sub)!r}[/] [dim](try: /accel regular | accelerated "
+            "| turbo | status | workflows | project)[/]")
+        return
+    prof = accel.profile(session.profile)
+    lines = accel.status_lines(session.profile, session.cwd, session.project_agents)
+    say(f"  [bold {prof['color']}]{escape(lines[0])}[/]")
+    for line in lines[1:]:
+        say("  " + escape(line))
+    say("  [dim]switch with /accel regular | accelerated | turbo · /accel workflows · "
+        f"own agents: {escape(str(accel.user_agents_dir()))}/*.md[/]")
 
 
 def _ask_user(args, ask, out):
@@ -951,7 +1103,13 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
                    else "asks before changes")
         from prompt_toolkit.formatted_text import HTML
         from html import escape
-        return HTML(f" <b>{escape(session.model)}</b> · {escape(ui.short_path(session.cwd))}"
+        from . import accel
+        speed = ""
+        if accel.is_active(session.profile):
+            speed = (f" · <style fg='{accel.profile(session.profile)['color']}'>"
+                     f"⚡ {session.profile}</style>")
+        return HTML(f" <b>{escape(session.model)}</b>{speed} · "
+                    f"{escape(ui.short_path(session.cwd))}"
                     f" · {approve} · Alt+Enter new line · /help ")
 
     prompt = ui.make_prompt(config.history_path(), toolbar)
@@ -983,7 +1141,8 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
         try:
             with ui.safe_interrupts():
                 reply = agent_turn(session.host, session.model, session.history,
-                                   session.confirm, out, stats=turn_stats, ask=session.ask)
+                                   session.confirm, out, stats=turn_stats, ask=session.ask,
+                                   delegate=session.delegate)
                 out.end()
             runtime = model_runtime(session.host, session.model)
             line = ui.stats_line(turn_stats, runtime)

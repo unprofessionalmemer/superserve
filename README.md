@@ -225,6 +225,86 @@ declined rather than run unattended.
 | `auto_approve` | `false`             | run commands and file changes without asking   |
 | `interface`    | `fullscreen`        | `fullscreen`, or `inline` to scroll in the terminal |
 | `context_length` | `16384`           | the model's context window in tokens (see below) |
+| `accel`        | `regular`           | accelerated generation for new chats: `regular`, `accelerated` or `turbo` |
+| `helper_model` | `qwen2.5-coder:7b`  | the fast model accelerated generation's helpers use |
+
+## Accelerated generation
+
+Salvaged from the old *accelerated-generation* (accelgen) pi addon. With it
+on, the agent gets an `accelgen` tool that hands work to **helper agents**.
+Helpers run on the fast 7B model, several at a time, each in its own fresh
+context, while the main chat stays on the 14B.
+
+Turn it on with `/accel accelerated` (or `turbo`) in a chat, or **Ctrl+G** in
+full screen. Make it the default with `superserve config set accel accelerated`.
+The input box border changes color to match the profile. It shimmers while
+idle in an accelerated profile, and a highlight sweeps along it while
+SuperServe works, as accelgen's editor border did.
+
+| profile       | helpers at once | context per helper | border  |
+|---------------|-----------------|--------------------|---------|
+| `regular`     | off             |                    | gray    |
+| `accelerated` | 2               | 8k tokens          | gold    |
+| `turbo`       | 4               | 4k tokens          | orange  |
+
+The agent can send one task, several tasks in parallel, a goal that is split
+into parallel tasks automatically, a chain (each task gets the previous
+result through `{previous}`), or a **workflow**:
+
+- `feature`: recon (2 in parallel), then plan, implement and review
+- `review`: collect the current change, review it, then run the tests
+- `debug`: reproduce, fix, then verify independently
+
+Built-in helpers: `worker`, `scout`, `architect`, `reviewer`, `debugger`,
+`sprinter`, `triage` and `patcher`. `/accel` lists them, and `/accel workflows`
+shows which helper does each phase in the current profile. Helpers still
+need your approval for commands and file changes, and the dialog says which
+helper is asking. Esc stops all of them.
+
+**Your own helpers** are Markdown files in `~/.config/superserve/agents/`:
+
+```markdown
+---
+name: tester
+description: writes unit tests for a module
+tools: read, write, edit, bash
+model: qwen2.5-coder:7b        # optional, defaults to helper_model
+profiles: [accelerated, turbo] # optional, defaults to both
+---
+You write focused pytest tests. Read the module first...
+```
+
+A project can keep helpers in `.superserve/agents/`. Those load only after
+`/accel project`, because their prompts come from the project's files.
+
+**How it fits on one GPU, and what it costs.** The 14B and 7B don't fit in an
+8 GB GPU together, and 14 GB of RAM can't keep both cached. So while helpers
+work, SuperServe unloads the 14B and runs the 7B on a second Ollama server
+(port 11435) that answers several requests at once. When the helpers finish,
+the 7B is unloaded and the 14B loads again. Measured on an RTX 5060 laptop
+(8 GB):
+
+| | |
+|---|---|
+| 7B, 1 request          | 60 tok/s |
+| 7B, 2 at once × 8k     | 114 tok/s in total, all on the GPU |
+| 7B, 4 at once × 4k     | 209 tok/s in total, all on the GPU |
+| 14B, for comparison    | 7 tok/s (only about half fits on the GPU) |
+| starting the helpers   | about 10 s |
+| reloading the 14B after | 20–60 s |
+
+So a hand-off costs up to about a minute of model swapping. It pays off for
+work that splits into parts and would take the 14B several minutes. It doesn't
+pay off for a quick question.
+
+**Helpers are less reliable than the main model.** In testing, 7B helpers
+asked to add docstrings to three small files got about half of the files
+right. A helper occasionally made a bad edit, such as leaving a duplicate
+function behind. Each result lists the files a helper changed and asks the
+main model to check them, and the approval dialog shows every edit before it
+happens. Read-only helpers (`scout`, `triage`, `reviewer`, `architect`) are
+the safest use. `superserve status` shows the profile, helper model and
+helper server, and `superserve down` stops both servers.
 
 ## Where Ollama lives
 

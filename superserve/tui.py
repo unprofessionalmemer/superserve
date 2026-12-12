@@ -13,6 +13,7 @@ second, so the model is never held up waiting on the screen.
 """
 
 import collections
+import math
 import os
 import threading
 import time
@@ -32,7 +33,7 @@ from textual.widgets import (Button, ContentSwitcher, Input, Markdown, OptionLis
                              TextArea)
 from textual.widgets.option_list import Option
 
-from . import chat, config, tools, ui
+from . import accel, chat, config, tools, ui
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -97,6 +98,9 @@ class TuiRenderer:
     def end(self):
         pass
 
+    def subagent(self, kind, data):
+        self._put("helper", kind, data)
+
 
 class TuiConfirm:
     """confirm(name, args) for agent_turn: asks in a dialog and waits."""
@@ -108,7 +112,7 @@ class TuiConfirm:
     def __call__(self, name, args):
         if name not in tools.MUTATING_TOOLS or self.state["allow_all"]:
             return True
-        holder = {"answer": None, "done": threading.Event()}
+        holder = {"answer": None, "done": threading.Event(), "who": chat.requester()}
         self.app.events.append(("confirm", name, args, holder))
         while not holder["done"].wait(0.1):
             if self.app.closing or (self.app.cancel is not None and self.app.cancel.is_set()):
@@ -177,6 +181,8 @@ def _result_summary(name, ok, output):
     lines = output.splitlines()
     if name == "ask_user" and ok:
         return ui.answers_summary(output), "cyan"
+    if name == "accelgen":
+        return ui.accel_result_summary(output), ("dim" if ok else "red")
     if name == "read" and ok and lines:
         return f"read {max(len(lines) - 1, 0)} lines", "dim"
     if not lines:
@@ -266,13 +272,14 @@ class ConfirmScreen(ModalScreen):
         Binding("escape", "answer('no')", "Deny", show=False),
     ]
 
-    def __init__(self, name, args):
+    def __init__(self, name, args, who=None):
         super().__init__()
         self.title_text, self.body = ui.tool_request_parts(name, args)
+        self.who = (who[0].upper() + who[1:]) if who else "SuperServe"
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Static(Text(f"SuperServe wants to {self.title_text}", style="bold yellow"),
+            yield Static(Text(f"{self.who} wants to {self.title_text}", style="bold yellow"),
                          id="dialog-title")
             with VerticalScroll(id="dialog-body"):
                 yield Static(self.body)
@@ -290,6 +297,97 @@ class ConfirmScreen(ModalScreen):
 
     def action_answer(self, answer):
         self.dismiss(answer)
+
+
+def _rgb(color):
+    color = color.lstrip("#")
+    return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, round(c))) for c in rgb)
+
+
+def _mix(a, b, t):
+    return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+
+class BorderEffect:
+    """The input box border from accelgen's editor effect.
+
+    Colored by the speed profile. Idle in an accelerated profile, a gradient
+    between the profile color and a darker shade scrolls along the top edge;
+    while SuperServe works, a bright highlight sweeps along it. Idle/working
+    and profile changes crossfade over TRANSITION seconds instead of snapping."""
+
+    FRAME = 0.07
+    TRANSITION = 0.45
+    PERIOD, BAND, PEAK = 26, 10, 0.85              # working sweep
+    IDLE_PERIOD, IDLE_SHADE, IDLE_COLS = 40, 0.55, 1.2  # idle gradient
+    HIGHLIGHT = (255, 255, 255)
+
+    def __init__(self, color, gradient, label=""):
+        self.base = self.target = self.start = _rgb(color)
+        self.progress = 1.0
+        self.idle_amount = self.idle_target = 1.0 if gradient else 0.0
+        self.blend = 0.0
+        self.count = 0
+        self.last = time.monotonic()
+        self.label = label
+        self.dirty = True
+
+    def retarget(self, color, gradient, label=""):
+        self.start, self.target, self.progress = self.base, _rgb(color), 0.0
+        self.idle_target = 1.0 if gradient else 0.0
+        self.label = label
+        self.dirty = True
+
+    def needs_frame(self, working):
+        settled = (self.progress >= 1 and self.idle_amount == self.idle_target
+                   and self.blend == (1.0 if working else 0.0))
+        return self.dirty or working or not settled or self.idle_target > 0
+
+    @staticmethod
+    def _toward(value, target, step):
+        return min(target, value + step) if value < target else max(target, value - step)
+
+    def column(self, i):
+        """Color of column i of the top edge in the current frame."""
+        idle = self.base
+        if self.idle_amount > 0:
+            phase = (i - self.count * self.IDLE_COLS) % self.IDLE_PERIOD
+            wave = 0.5 - 0.5 * math.cos(phase / self.IDLE_PERIOD * 2 * math.pi)
+            idle = _mix(self.base, _mix(self.base, (0, 0, 0), self.IDLE_SHADE),
+                        wave * self.idle_amount)
+        if self.blend <= 0:
+            return idle
+        delta = (i - self.count % self.PERIOD) % self.PERIOD
+        dist = min(delta, self.PERIOD - delta)
+        intensity = max(0.0, 1 - dist / (self.BAND / 2))
+        work = _mix(self.base, self.HIGHLIGHT, intensity * self.PEAK)
+        return work if self.blend >= 1 else _mix(idle, work, self.blend)
+
+    def frame(self, width, working):
+        """Advance one frame: (border color, top-edge Text, bottom label Text)."""
+        now = time.monotonic()
+        step = (now - self.last) / self.TRANSITION
+        self.last = now
+        self.count += 1
+        if self.progress < 1:
+            self.progress = min(1.0, self.progress + step)
+            self.base = _mix(self.start, self.target, self.progress)
+        self.idle_amount = self._toward(self.idle_amount, self.idle_target, step)
+        self.blend = self._toward(self.blend, 1.0 if working else 0.0, step)
+        self.dirty = False
+        color = _hex(self.base)
+        top = Text()
+        if self.idle_amount > 0 or self.blend > 0:
+            for i in range(width):
+                top.append("━", style=_hex(self.column(i)))
+        else:
+            top.append("━" * width, style=color)
+        bottom = Text(f" ⚡ {self.label} ", style=f"bold {color}") if self.label else Text("")
+        return color, top, bottom
 
 
 class QuestionScreen(ModalScreen):
@@ -509,10 +607,12 @@ class SuperServeApp(App):
     .note.welcome { margin: 0; color: $text; }
     Markdown { margin: 0 0 0 1; padding: 0; background: transparent; }
     .panel { margin: 1 0 0 0; }
-    #composer { height: auto; max-height: 10; border-top: tall $primary-background; }
+    #composer { height: auto; max-height: 12; }
     #hints { height: auto; color: $text-muted; padding: 0 1; display: none; }
     #hints.shown { display: block; }
-    ChatInput { height: auto; max-height: 8; padding: 0 1; background: transparent; }
+    ChatInput { height: auto; max-height: 9; padding: 0 1; background: transparent;
+                border-bottom: heavy #8a8a8a; border-subtitle-align: right; }
+    #edge { height: 1; }
     #statusbar { height: 1; background: $boost; }
     #status-left { width: 1fr; padding: 0 1; }
     #status-right { width: auto; padding: 0 1; }
@@ -546,6 +646,7 @@ class SuperServeApp(App):
         Binding("ctrl+b", "toggle_panel", "Panel"),
         Binding("ctrl+t", "toggle_auto", "Auto-approve"),
         Binding("ctrl+l", "new_chat", "New chat"),
+        Binding("ctrl+g", "cycle_profile", "Speed profile"),
     ]
 
     def __init__(self, model, host=chat.DEFAULT_HOST, auto_approve=False, resume=None,
@@ -574,6 +675,10 @@ class SuperServeApp(App):
         self.history = config.load_input_history()
         self._draining = False
         self.closing = False  # set on exit, so a waiting agent thread lets go
+        active = accel.is_active(self.session.profile)
+        self.border = BorderEffect(accel.profile(self.session.profile)["color"], active,
+                                   self.session.profile if active else "")
+        self.helpers = {}           # index -> [agent, state] for the running accelgen call
 
     # -- layout ------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -589,6 +694,7 @@ class SuperServeApp(App):
                 yield Static(classes="panel", id="p-files")
         with Vertical(id="composer"):
             yield Static(id="hints")
+            yield Static(id="edge")
             yield ChatInput(self.history, id="input")
         with Horizontal(id="statusbar"):
             yield Static(id="status-left")
@@ -605,6 +711,7 @@ class SuperServeApp(App):
         if self.resume:
             self._render_history(self.session.history)
         self.set_interval(0.05, self._drain)
+        self.set_interval(BorderEffect.FRAME, self._paint_border)
         self.set_interval(0.25, self._tick)
         self.set_interval(3, self.poll_runtime)
         self.poll_runtime()
@@ -670,6 +777,10 @@ class SuperServeApp(App):
         top.append("✦ SuperServe", style="bold cyan")
         top.append("   ")
         top.append(self.session.model, style="bold")
+        if accel.is_active(self.session.profile):
+            prof = accel.profile(self.session.profile)
+            top.append(f"   ⚡ {self.session.profile}", style=f"bold {prof['color']}")
+            top.append(f" helpers on {accel.helper_model()}", style="dim")
         top.append("   " + ui.short_path(self.session.cwd), style="dim")
         self.query_one("#topbar", Static).update(top)
 
@@ -755,6 +866,8 @@ class SuperServeApp(App):
             ("started", self.started.strftime("%H:%M")),
             ("messages", str(turns)),
             ("approvals", approve),
+            ("speed", Text(self.session.profile + " (Ctrl+G)",
+                           style=accel.profile(self.session.profile)["color"])),
         ])
 
     def _panel_activity(self):
@@ -832,7 +945,7 @@ class SuperServeApp(App):
                         holder["answer"] = answer
                         holder["done"].set()
                         self.set_state("wait", f"running {name}")
-                    self.push_screen(ConfirmScreen(name, args), answered)
+                    self.push_screen(ConfirmScreen(name, args, holder.get("who")), answered)
                 elif kind == "ask":
                     _, questions, holder = event
                     self.set_state("question")
@@ -842,6 +955,8 @@ class SuperServeApp(App):
                         holder["done"].set()
                         self.set_state("wait", "thinking")
                     self.push_screen(QuestionScreen(questions), answered_q)
+                elif kind == "helper":
+                    await self._helper_event(event[1], event[2])
                 elif kind == "stats":
                     self.last_stats = event[1]
                     self.refresh_details()
@@ -850,6 +965,44 @@ class SuperServeApp(App):
                     await self.chat_log.mount(Note(event[1], "info"))
         finally:
             self._draining = False
+
+    async def _helper_event(self, kind, data):
+        line = ui.helper_line(kind, data)
+        if kind == "start":
+            self.helpers[data["index"]] = [data["agent"], "running"]
+        elif kind == "done":
+            self.helpers[data["index"]] = [data["agent"],
+                                           "done" if data.get("ok") else "failed"]
+            icon = "◆" if data.get("ok") else ("⊘" if data.get("aborted") else "✗")
+            style = "green" if data.get("ok") else ("yellow" if data.get("aborted") else "red")
+            self.activity.append((icon, style, f"helper {data['index']} {data['agent']}"))
+        elif kind == "tool":
+            self.activity.append(("·", "dim", f"  {data['index']} {data['name']} "
+                                  f"{ui._summarize_args(data['name'], data.get('args') or {})}"))
+        if self.helpers:
+            done = sum(1 for _, st in self.helpers.values() if st != "running")
+            self.set_state("wait", f"helpers working · {done}/{len(self.helpers)} done")
+        if line is not None:
+            self.current_md = None
+            note = Note(line, "info")
+            note.add_class("helper")
+            await self.chat_log.mount(note)
+        self.refresh_details()
+
+    def _paint_border(self):
+        if not self.border.needs_frame(self.running):
+            return
+        width = self.input.size.width
+        color, top, bottom = self.border.frame(width, self.running)
+        self.query_one("#edge", Static).update(top)
+        self.input.styles.border_bottom = ("heavy", color)
+        self.input.border_subtitle = bottom
+
+    def _profile_changed(self):
+        prof = accel.profile(self.session.profile)
+        self.border.retarget(prof["color"], accel.is_active(self.session.profile),
+                             self.session.profile if accel.is_active(self.session.profile) else "")
+        self.refresh_details()
 
     async def _append_text(self, text):
         if self.current_md is None:
@@ -948,6 +1101,8 @@ class SuperServeApp(App):
             self._render_history(self.session.history)
         for n in notes:
             await self.chat_log.mount(Note(n))
+        if name in ("/accel", "/resume", "/clear"):
+            self._profile_changed()
         self.refresh_details()
         self.poll_runtime()
 
@@ -1005,7 +1160,7 @@ class SuperServeApp(App):
         try:
             reply = chat.agent_turn(session.host, session.model, session.history,
                                     self.confirm, out, cancel=self.cancel, stats=turn_stats,
-                                    ask=session.ask)
+                                    ask=session.ask, delegate=session.delegate)
             if reply is None:
                 out.line("Hit the limit of tool steps for one message; say \"continue\" "
                          "to keep going.")
@@ -1022,6 +1177,7 @@ class SuperServeApp(App):
         finally:
             self.running = False
             self.cancel = None
+            self.helpers = {}
             self.set_state("idle")
             session.save()
             self.call_from_thread(self.poll_runtime)
@@ -1039,6 +1195,20 @@ class SuperServeApp(App):
         if self.input.text:
             raise SkipAction()
         self.exit()
+
+    def action_cycle_profile(self):
+        if self.running:
+            self.notify("Change the speed profile after this reply (Esc stops it).",
+                        severity="warning")
+            return
+        order = list(accel.PROFILE_NAMES)
+        nxt = order[(order.index(self.session.profile) + 1) % len(order)]
+        self.session.set_profile(nxt)
+        prof = accel.profile(nxt)
+        self.notify(f"{nxt}: {prof['description']}" +
+                    (f" (helpers on {accel.helper_model()})" if accel.is_active(nxt) else ""),
+                    title="Speed profile")
+        self._profile_changed()
 
     def action_toggle_panel(self):
         self.query_one("#side").toggle_class("hidden")

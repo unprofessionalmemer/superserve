@@ -21,6 +21,9 @@ SETTINGS = {
     "interface": ("fullscreen", "chat look: fullscreen, or inline (scrolls in the terminal)"),
     "context_length": (16384, "tokens the model can keep in view; more uses more memory "
                               "and can be slower (restart the server to apply)"),
+    "accel": ("regular", "accelerated generation for new chats: regular (off), accelerated "
+                         "(2 helpers at once) or turbo (4 at once)"),
+    "helper_model": ("qwen2.5-coder:7b", "the fast model accelerated generation's helpers use"),
 }
 
 # Allowed range for whole-number settings.
@@ -31,6 +34,7 @@ INT_RANGES = {
 # Settings that only take certain values.
 CHOICES = {
     "interface": ("fullscreen", "inline"),
+    "accel": ("regular", "accelerated", "turbo"),
 }
 
 
@@ -171,7 +175,7 @@ def _title(messages):
     return "(empty)"
 
 
-def save_session(session_id, model, cwd, messages):
+def save_session(session_id, model, cwd, messages, extra=None):
     """Write a chat session to disk. The system prompt is not stored: it is
     rebuilt for the folder the session is resumed in."""
     convo = [m for m in messages if m.get("role") != "system"]
@@ -192,6 +196,7 @@ def save_session(session_id, model, cwd, messages):
         "model": model,
         "title": _title(convo),
         "messages": convo,
+        **(extra or {}),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")

@@ -328,6 +328,9 @@ def cmd_start(args):
 def cmd_stop(args):
     """Stop the Ollama server."""
     ui = _ui()
+    from . import accel
+    if accel.stop_helper_server():
+        ui.console.print("[green]✓[/] helper server stopped")
     # Match the process name exactly, so unrelated commands that merely
     # mention "ollama" are left alone.
     _run(["pkill", "-x", "ollama"], capture=True, check=False)
@@ -408,11 +411,28 @@ def cmd_status(args):
     else:
         ui.check_row(t, None, "default model", model)
     _context_row(ui, t, running)
+    _accel_row(ui, t, models)
     pi_cfg = AGENT_DIR / "models.json"
     pi_ok = pi_cfg.exists() and "ollama" in pi_cfg.read_text()
     ui.check_row(t, pi_ok if pi_ok else None, "pi integration",
                  "installed" if pi_ok else "not installed (superserve pi install)")
     ui.console.print(t)
+
+
+def _accel_row(ui, table, models):
+    """Accelerated generation: the default profile, helper model and server."""
+    from . import accel
+    name = config.get("accel")
+    helper = accel.helper_model()
+    server = accel.helper_status()
+    detail = f"{name} by default · helpers on {helper}"
+    if server["running"]:
+        detail += f" · helper server running ({server.get('parallel', '?')} at a time)"
+    if models and helper not in models:
+        ui.check_row(table, False, "accelerated gen", detail + " (not downloaded)",
+                     f"superserve models pull {helper}")
+    else:
+        ui.check_row(table, None, "accelerated gen", detail)
 
 
 def _context_row(ui, table, running):

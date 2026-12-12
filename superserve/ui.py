@@ -18,6 +18,7 @@ from rich.console import Console, Group
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.padding import Padding
+from rich.markup import escape
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
@@ -187,6 +188,8 @@ def _summarize_args(name, args):
         return f"{short_path(args.get('path', ''))}  ({n} line{'' if n == 1 else 's'})"
     if name == "edit":
         return short_path(args.get("path", ""))
+    if name == "accelgen":
+        return accel_summary(args)
     if name == "ask_user":
         qs = args.get("questions")
         if isinstance(qs, list) and len(qs) > 1:
@@ -195,6 +198,32 @@ def _summarize_args(name, args):
         text = q.get("question", "") if isinstance(q, dict) else str(q)
         return " ".join(str(text).split())
     return ", ".join(f"{k}={v!r}" for k, v in args.items())
+
+
+def accel_summary(args):
+    """'3 tasks in parallel' / 'workflow feature: add pagination' for an accelgen call."""
+    def count(v):
+        return len(v) if isinstance(v, list) else 1
+    if args.get("workflow"):
+        wf = args["workflow"] if isinstance(args["workflow"], dict) else {"name": args["workflow"]}
+        inp = " ".join(str(wf.get("input", "")).split())
+        return f"workflow {wf.get('name', '?')}" + (f": {inp}" if inp else "")
+    if args.get("tasks"):
+        return f"{count(args['tasks'])} tasks in parallel"
+    if args.get("chain"):
+        return f"chain of {count(args['chain'])} tasks"
+    if args.get("goal"):
+        return "goal: " + " ".join(str(args["goal"]).split())
+    if args.get("task"):
+        agent = args.get("agent")
+        return (f"{agent}: " if agent else "") + " ".join(str(args["task"]).split())
+    return ""
+
+
+def accel_result_summary(output):
+    """First line of an accelgen result: 'Helpers finished 3 of 3 task(s) in 41s (…)'."""
+    first = (output or "").strip().splitlines()
+    return first[0] if first else "(no output)"
 
 
 def answers_summary(output):
@@ -318,6 +347,11 @@ class RichRenderer:
             self.console.print(Text("    ⎿ " + answers_summary(output), style="cyan"),
                                overflow="ellipsis", no_wrap=True)
             return
+        if name == "accelgen":
+            self.console.print(Text("    ⎿ " + accel_result_summary(output),
+                                    style="green" if ok else "red"),
+                               overflow="ellipsis", no_wrap=True)
+            return
         if name == "read" and ok and lines:
             summary = f"read {max(len(lines) - 1, 0)} lines"
         elif not lines:
@@ -336,6 +370,53 @@ class RichRenderer:
     def end(self):
         self.flush()
 
+    def subagent(self, kind, data):
+        """Progress from accelerated generation's helpers (called from their threads)."""
+        line = helper_line(kind, data)
+        if line is None:
+            return
+        with _drawing_guard(), self._lock:
+            label = self._label
+            self.flush()
+            self.console.print(line, overflow="ellipsis", no_wrap=True)
+            self._printed_block = False
+            if label:  # keep the "⋯ helpers working" status going
+                self._label = label
+                self._ensure_live()
+
+
+def helper_line(kind, data):
+    """A one-line Text for a helper progress event, or None to show nothing."""
+    if kind == "swap":
+        return Text(f"    ⇄ {data.get('text', '')}", style="dim")
+    if kind == "phase":
+        return Text(f"    ▸ {data.get('title', '')}", style=f"bold {ACCENT}")
+    if kind == "start":
+        t = Text(f"    ◇ {data['index']} ", style="dim")
+        t.append(data["agent"], style="bold")
+        t.append("  " + " ".join(str(data.get("task", "")).split()), style="dim")
+        return t
+    if kind == "tool":
+        t = Text(f"      {data['index']} ", style="dim")
+        t.append(data["name"], style=ACCENT)
+        t.append("  " + _summarize_args(data["name"], data.get("args") or {}), style="dim")
+        return t
+    if kind == "done":
+        if data.get("aborted"):
+            icon, style, word = "⊘", "yellow", "stopped"
+        elif data.get("ok"):
+            icon, style, word = "◆", "green", "done"
+        else:
+            icon, style, word = "✗", "red", "failed"
+        t = Text(f"    {icon} {data['index']} ", style=style)
+        t.append(data["agent"], style=f"bold {style}")
+        extra = f"  {word} in {fmt_seconds(data.get('seconds') or 0)}"
+        if data.get("tokens"):
+            extra += f" · {data['tokens']} tokens"
+        t.append(extra, style="dim")
+        return t
+    return None
+
 
 # ---------------------------------------------------------------------------
 # Asking before a tool runs
@@ -352,8 +433,15 @@ def show_tool_request(name, args, con=None):
     """Show what the agent wants to run or change, in a panel."""
     con = con or console
     title, body = tool_request_parts(name, args)
-    con.print(Panel(body, title=f"[bold]SuperServe wants to {title}[/]",
+    con.print(Panel(body, title=f"[bold]{escape(requester_label())} wants to {title}[/]",
                     title_align="left", border_style="yellow", padding=(0, 1)))
+
+
+def requester_label():
+    """Who is asking for approval: 'SuperServe', or a helper like 'Helper 2 (worker)'."""
+    from . import chat
+    who = chat.requester()
+    return who[0].upper() + who[1:] if who else "SuperServe"
 
 
 def tool_request_parts(name, args):
@@ -510,6 +598,7 @@ SLASH_COMMANDS = {
     "/help": "show commands and keys",
     "/model": "show or switch the model: /model [name]",
     "/auto": "toggle asking before commands and file changes",
+    "/accel": "accelerated generation: /accel [regular|accelerated|turbo|workflows]",
     "/clear": "start a fresh conversation",
     "/sessions": "list saved conversations",
     "/resume": "continue a saved conversation: /resume <id>",
