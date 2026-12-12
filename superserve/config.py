@@ -19,6 +19,13 @@ SETTINGS = {
     "model": (DEFAULT_MODEL, "model used by chat and ask when -m is not given"),
     "auto_approve": (False, "run commands and file changes without asking"),
     "interface": ("fullscreen", "chat look: fullscreen, or inline (scrolls in the terminal)"),
+    "context_length": (16384, "tokens the model can keep in view; more uses more memory "
+                              "and can be slower (restart the server to apply)"),
+}
+
+# Allowed range for whole-number settings.
+INT_RANGES = {
+    "context_length": (2048, 131072),
 }
 
 # Settings that only take certain values.
@@ -82,6 +89,17 @@ def parse_value(key, raw):
         if lowered in ("0", "false", "no", "off"):
             return False
         raise ValueError(f"{key} must be true or false, not {raw!r}")
+    if isinstance(default, int):
+        text = str(raw).strip().lower().replace(",", "").replace("_", "")
+        mult = 1024 if text.endswith("k") else 1
+        try:
+            number = int(text[:-1] if mult > 1 else text) * mult
+        except ValueError:
+            raise ValueError(f"{key} must be a whole number like 16384 or 16k, not {raw!r}")
+        low, high = INT_RANGES.get(key, (None, None))
+        if low is not None and not low <= number <= high:
+            raise ValueError(f"{key} must be between {low:,} and {high:,}, not {number:,}")
+        return number
     value = str(raw).strip()
     if key in CHOICES and value not in CHOICES[key]:
         raise ValueError(f"{key} must be one of: {', '.join(CHOICES[key])} (not {raw!r})")

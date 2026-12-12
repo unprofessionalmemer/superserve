@@ -68,3 +68,21 @@ def test_load_by_prefix_and_ambiguity():
         config.load_session("20261211")
     with pytest.raises(KeyError):
         config.load_session("zzz")
+
+
+def test_context_length_parsing():
+    assert config.get("context_length") == 16384
+    assert config.set_value("context_length", "8192") == 8192
+    assert config.set_value("context_length", "32k") == 32768
+    assert config.set_value("context_length", "16,384") == 16384
+    with pytest.raises(ValueError):
+        config.set_value("context_length", "lots")
+    with pytest.raises(ValueError):
+        config.set_value("context_length", "512")
+    assert config.get("context_length") == 16384
+
+
+def test_interface_choices():
+    assert config.set_value("interface", "inline") == "inline"
+    with pytest.raises(ValueError):
+        config.set_value("interface", "sideways")

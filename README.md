@@ -194,6 +194,7 @@ declined rather than run unattended.
 | `model`        | `qwen2.5-coder:14b` | model for chat and ask (`superserve models use`) |
 | `auto_approve` | `false`             | run commands and file changes without asking   |
 | `interface`    | `fullscreen`        | `fullscreen`, or `inline` to scroll in the terminal |
+| `context_length` | `16384`           | the model's context window in tokens (see below) |
 
 ## Where Ollama lives
 
@@ -246,6 +247,33 @@ superserve models pull qwen2.5-coder:7b
 superserve models use qwen2.5-coder:7b      # default for chat and ask
 superserve pi install -m qwen2.5-coder:7b   # and for pi
 ```
+
+## Context window
+
+The **context window** is how much text the model can keep in view at once:
+SuperServe's instructions and tool descriptions (about 650 tokens), the whole
+conversation, and every file or command output the agent has looked at. When
+it is full, Ollama silently drops the oldest part, and the model forgets the
+start of the chat.
+
+Ollama's default is only 4,096 tokens, although these models support 32,768.
+SuperServe starts Ollama with **16,384** instead. The full-screen chat's
+context meter shows how much is in use. A bigger window needs more memory, so
+more of the model may spill from the GPU to the CPU, which is slower.
+Measured on this machine (8 GB GPU):
+
+| window | 14b speed | 14b on GPU | 7b speed | 7b on GPU |
+|--------|-----------|------------|----------|-----------|
+| 4,096  | 11.7 tok/s | 88%       | 70.0 tok/s | 100%    |
+| 8,192  | 10.4 tok/s | 62%       | 69.7 tok/s | 100%    |
+| 16,384 | 8.6 tok/s  | 55%       | 64.5 tok/s | 100%    |
+
+Change it with `superserve config set context_length 8k` (anything from 2k
+to 128k), then restart the server with `superserve down && superserve up`.
+`superserve doctor` tells you if the running server doesn't match the setting.
+If you set `OLLAMA_CONTEXT_LENGTH` yourself, that wins. If Ollama runs as a
+system service, set the window there instead, since SuperServe only controls
+the server it starts.
 
 ## How pi integration works
 

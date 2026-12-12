@@ -147,11 +147,12 @@ def model_details():
     return sorted(out, key=lambda r: r["name"])
 
 
-def _start_background(cmd):
+def _start_background(cmd, env=None):
     """Start a long-running helper in its own session, so Ctrl+C in a chat
     (or closing this terminal) doesn't take it down with it."""
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     stdin=subprocess.DEVNULL, start_new_session=True)
+                     stdin=subprocess.DEVNULL, start_new_session=True,
+                     env={**os.environ, **(env or {})})
 
 
 def _wait_for(check, seconds=30):
@@ -162,14 +163,33 @@ def _wait_for(check, seconds=30):
     return False
 
 
+def context_length():
+    """The context window SuperServe asks Ollama for: OLLAMA_CONTEXT_LENGTH
+    if you set it yourself, else the context_length setting."""
+    env = os.environ.get("OLLAMA_CONTEXT_LENGTH", "").strip()
+    if env.isdigit():
+        return int(env)
+    return int(config.get("context_length"))
+
+
 def start_ollama():
     """Start the Ollama server if needed. Returns True once it is up."""
     if is_ollama_running():
         return True
     if not cmd_instance_has_ollama():
         return False
-    _start_background([_ollama_bin(), "serve"])
+    _start_background([_ollama_bin(), "serve"],
+                      env={"OLLAMA_CONTEXT_LENGTH": str(context_length())})
     return _wait_for(is_ollama_running)
+
+
+def loaded_context_length():
+    """The context window of whatever model Ollama has loaded, or None."""
+    data = _api("/api/ps") or {}
+    for m in data.get("models", []):
+        if m.get("context_length"):
+            return m["context_length"]
+    return None
 
 
 def ensure_server(model=None):
@@ -186,6 +206,11 @@ def ensure_server(model=None):
             ui.console.print("[red]The model server didn't start within 30s.[/] "
                              "Try [bold]superserve doctor[/].")
             raise SystemExit(1)
+    actual, wanted = loaded_context_length(), context_length()
+    if actual and actual != wanted:
+        ui.console.print(f"[yellow]The model server is using a {actual:,}-token context window; "
+                         f"your setting is {wanted:,}.[/] [dim]Apply it with: "
+                         f"superserve down && superserve up[/]")
     if model:
         installed = list_models()
         if installed and model not in installed:
@@ -293,7 +318,8 @@ def cmd_start(args):
     with ui.console.status("Starting the model server…", spinner="dots"):
         ok = start_ollama()
     if ok:
-        ui.console.print(f"[green]✓[/] model server running at {OLLAMA_ENDPOINT}")
+        ui.console.print(f"[green]✓[/] model server running at {OLLAMA_ENDPOINT} "
+                         f"[dim](context window {context_length():,} tokens)[/]")
     else:
         ui.console.print("[red]✗ the model server didn't start within 30s[/] "
                          "[dim](is Ollama installed? try superserve doctor)[/]")
@@ -381,11 +407,26 @@ def cmd_status(args):
         ui.check_row(t, None, "downloaded", ", ".join(models) or "(none)")
     else:
         ui.check_row(t, None, "default model", model)
+    _context_row(ui, t, running)
     pi_cfg = AGENT_DIR / "models.json"
     pi_ok = pi_cfg.exists() and "ollama" in pi_cfg.read_text()
     ui.check_row(t, pi_ok if pi_ok else None, "pi integration",
                  "installed" if pi_ok else "not installed (superserve pi install)")
     ui.console.print(t)
+
+
+def _context_row(ui, table, running):
+    """Compare the context window the loaded model has with the setting."""
+    wanted = context_length()
+    actual = loaded_context_length() if running else None
+    if actual is None:
+        ui.check_row(table, None, "context window", f"{wanted:,} tokens (setting)")
+    elif actual == wanted:
+        ui.check_row(table, True, "context window", f"{actual:,} tokens")
+    else:
+        ui.check_row(table, False, "context window",
+                     f"{actual:,} tokens, setting is {wanted:,}",
+                     "restart the server: superserve down && superserve up")
 
 
 def cmd_doctor(args):
@@ -410,6 +451,7 @@ def cmd_doctor(args):
                          "pick a tool-capable model: superserve models")
     else:
         ui.check_row(t, None, "default model", f"{model} (start the server to check it)")
+    _context_row(ui, t, running)
     ui.check_row(t, is_proxy_running() or None, "pi proxy",
                  "running" if is_proxy_running() else "not running (only pi needs it)")
     pi_path = _which("pi")
@@ -532,6 +574,14 @@ def cmd_config_set(args):
         raise SystemExit(1)
     shown = str(value).lower() if isinstance(value, bool) else value
     ui.console.print(f"[green]✓[/] {args.key} = [bold]{shown}[/]")
+    if args.key == "context_length":
+        if is_ollama_running():
+            ui.console.print("[yellow]The model server is running with its old setting.[/] "
+                             "Apply this with: [bold]superserve down && superserve up[/]")
+        pi_cfg = AGENT_DIR / "models.json"
+        if pi_cfg.exists() and "ollama" in pi_cfg.read_text():
+            ui.console.print("[dim]pi reads the window from its own config; update it with: "
+                             "superserve pi install[/]")
 
 
 def cmd_config_path(args):
@@ -605,7 +655,7 @@ def cmd_pi_install(args):
                             "cacheRead": 0,
                             "cacheWrite": 0,
                         },
-                        "contextWindow": 64000,
+                        "contextWindow": context_length(),
                         "maxTokens": 4096,
                     }
                 ],

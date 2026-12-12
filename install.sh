@@ -61,8 +61,7 @@ ensure_python_env
 ensure_ollama
 
 echo "Starting Ollama server..."
-"${LOCAL_BIN}" serve >/dev/null 2>&1 &
-sleep 2
+"${SELF_DIR}/bin/superserve" start
 
 echo "Pulling model ${MODEL}..."
 "${LOCAL_BIN}" pull "${MODEL}"

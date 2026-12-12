@@ -129,3 +129,45 @@ def test_models_use_saves_default():
     with mock.patch.object(cli, "is_ollama_running", lambda: False):
         cli.cmd_models_use(type("A", (), {"name": "qwen2.5-coder:7b"})())
     assert config.get("model") == "qwen2.5-coder:7b"
+
+
+def test_start_ollama_passes_context_window(monkeypatch):
+    from superserve import config
+    config.set_value("context_length", "12k")
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    started = {}
+    with mock.patch.object(cli, "is_ollama_running", side_effect=[False, True]), \
+         mock.patch.object(cli, "cmd_instance_has_ollama", lambda: True), \
+         mock.patch.object(cli.subprocess, "Popen",
+                           lambda cmd, **kw: started.update(cmd=cmd, env=kw["env"])):
+        assert cli.start_ollama()
+    assert started["cmd"][-1] == "serve"
+    assert started["env"]["OLLAMA_CONTEXT_LENGTH"] == "12288"
+
+
+def test_own_ollama_context_env_wins(monkeypatch):
+    monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "32768")
+    assert cli.context_length() == 32768
+
+
+def test_pi_install_uses_real_context_window(tmp_path, monkeypatch):
+    from superserve import config
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    config.set_value("context_length", "16384")
+    path = _run_pi_install(tmp_path)
+    data = json.loads(path.read_text())
+    assert data["providers"]["ollama"]["models"][0]["contextWindow"] == 16384
+
+
+def test_doctor_flags_context_mismatch(monkeypatch):
+    from rich.console import Console
+    import io
+    monkeypatch.delenv("OLLAMA_CONTEXT_LENGTH", raising=False)
+    buf = io.StringIO()
+    from superserve import ui
+    t = ui.status_table()
+    with mock.patch.object(cli, "loaded_context_length", lambda: 4096):
+        cli._context_row(ui, t, running=True)
+    Console(file=buf, width=150).print(t)
+    out = buf.getvalue()
+    assert "4,096 tokens, setting is 16,384" in out and "superserve down" in out
