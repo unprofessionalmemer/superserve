@@ -187,7 +187,21 @@ def _summarize_args(name, args):
         return f"{short_path(args.get('path', ''))}  ({n} line{'' if n == 1 else 's'})"
     if name == "edit":
         return short_path(args.get("path", ""))
+    if name == "ask_user":
+        qs = args.get("questions")
+        if isinstance(qs, list) and len(qs) > 1:
+            return f"{len(qs)} questions"
+        q = qs[0] if isinstance(qs, list) and qs else (qs if isinstance(qs, dict) else args)
+        text = q.get("question", "") if isinstance(q, dict) else str(q)
+        return " ".join(str(text).split())
     return ", ".join(f"{k}={v!r}" for k, v in args.items())
+
+
+def answers_summary(output):
+    """'Scope: Just this file · Style: "tabs" (their own words)' from an ask_user result."""
+    lines = (output or "").splitlines()
+    picked = [l[2:] for l in lines if l.startswith("- ")]
+    return " · ".join(picked) if picked else (lines[0] if lines else "")
 
 
 class RichRenderer:
@@ -300,6 +314,10 @@ class RichRenderer:
     def tool_result(self, name, ok, output):
         output = (output or "").rstrip()
         lines = output.splitlines()
+        if name == "ask_user" and ok:
+            self.console.print(Text("    ⎿ " + answers_summary(output), style="cyan"),
+                               overflow="ellipsis", no_wrap=True)
+            return
         if name == "read" and ok and lines:
             summary = f"read {max(len(lines) - 1, 0)} lines"
         elif not lines:
@@ -382,6 +400,106 @@ def ask_permission(con=None):
     with _echo_restored():
         return con.input("  [bold]Allow?[/] [green]y[/]es / [red]n[/]o / "
                          "[cyan]a[/]lways this session [dim](Enter = no)[/] › ")
+
+
+# ---------------------------------------------------------------------------
+# Asking the user questions (inline chat)
+# ---------------------------------------------------------------------------
+
+def _question_panel(q, number, total):
+    body = Text(q["question"], style="bold")
+    body.append("\n")
+    for i, opt in enumerate(q["options"], 1):
+        body.append(f"\n  {i}. ", style=ACCENT)
+        body.append(opt["label"], style="bold")
+        if opt["description"]:
+            body.append(f"  {opt['description']}", style="dim")
+    body.append("\n\n")
+    if q["options"]:
+        how = ("Pick one or more: numbers separated by commas (e.g. 1,3)" if q["multi"]
+               else "Pick a number")
+        body.append(how + ", or type your own answer. Enter on its own skips.", style="dim")
+    else:
+        body.append("Type your answer. Enter on its own skips.", style="dim")
+    title = f"[bold]{q['header']}[/]  [dim]question {number} of {total}[/]"
+    return Panel(body, title=title, title_align="left", border_style=ACCENT, padding=(0, 1))
+
+
+def parse_answer(q, raw):
+    """'2' / '1,3' pick options; anything else is the user's own answer.
+    Returns {"selected": [...], "own": str}, None to skip, or raises ValueError."""
+    raw = raw.strip()
+    if not raw:
+        return None
+    pieces = [p.strip() for p in raw.replace(" ", ",").split(",") if p.strip()]
+    if q["options"] and pieces and all(p.isdigit() for p in pieces):
+        picks = []
+        for p in pieces:
+            n = int(p)
+            if not 1 <= n <= len(q["options"]):
+                raise ValueError(f"pick a number from 1 to {len(q['options'])}")
+            label = q["options"][n - 1]["label"]
+            if label not in picks:
+                picks.append(label)
+        if len(picks) > 1 and not q["multi"]:
+            raise ValueError("this question takes one answer")
+        return {"selected": picks, "own": ""}
+    return {"selected": [], "own": raw}
+
+
+def review_table(questions, answers):
+    """The answers so far, one row per question (the review step)."""
+    from . import tools
+    table = Table(box=None, padding=(0, 2), show_header=False)
+    table.add_column(style=ACCENT, no_wrap=True)
+    table.add_column(style="bold", no_wrap=True)
+    table.add_column()
+    for i, (q, a) in enumerate(zip(questions, answers), 1):
+        text = tools.answer_text(q, a)
+        table.add_row(str(i), Text(q["header"]),
+                      Text(text) if text else Text("(skipped)", style="yellow"))
+    return table
+
+
+def ask_questions(questions, con=None, input_fn=None):
+    """Ask ask_user questions one at a time, then show a review step where any
+    answer can be changed. Returns the answers, or None if the user cancels."""
+    con = con or console
+    read = input_fn or (lambda prompt: con.input(prompt))
+    answers = [None] * len(questions)
+
+    def ask_one(i):
+        con.print(_question_panel(questions[i], i + 1, len(questions)))
+        while True:
+            raw = read("  [bold cyan]›[/] ")
+            try:
+                answers[i] = parse_answer(questions[i], raw)
+                return
+            except ValueError as e:
+                con.print(f"  [red]{e}[/]")
+
+    try:
+        with _echo_restored():
+            for i in range(len(questions)):
+                ask_one(i)
+            while True:
+                con.print(Panel(review_table(questions, answers),
+                                title="[bold]Review your answers[/]", title_align="left",
+                                border_style="green", padding=(0, 1)))
+                raw = read("  [bold]Enter[/] to send · a [cyan]number[/] to change that answer · "
+                           "[red]c[/] to cancel › ").strip().lower()
+                if not raw:
+                    return answers
+                if raw in ("c", "cancel", "q"):
+                    return None
+                if raw.isdigit() and 1 <= int(raw) <= len(questions):
+                    ask_one(int(raw) - 1)
+                else:
+                    con.print(f"  [red]type a number from 1 to {len(questions)}, "
+                              "press Enter, or c[/]")
+    except (EOFError, KeyboardInterrupt):
+        con.print("  [dim]questions closed[/]")
+        return None
 
 
 # ---------------------------------------------------------------------------

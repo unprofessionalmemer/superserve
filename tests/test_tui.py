@@ -220,3 +220,80 @@ def test_files_panel_shows_paths_relative_to_the_chat_folder():
         assert app._show_path("/work/proj/src/a.py") == "src/a.py"
         assert app._show_path("/elsewhere/b.py") == "/elsewhere/b.py"
     _run([], t)
+
+
+# ---- questions dialog ----
+
+from superserve import tools as _tools
+from textual.widgets import Input, OptionList
+
+TUI_QS = _tools.normalize_questions({"questions": [
+    {"question": "Which style?", "header": "Style",
+     "options": [{"label": "Tabs", "description": "one tab per level"}, {"label": "Spaces"}]},
+    {"question": "Which checks?", "header": "Checks", "options": ["lint", "types", "tests"],
+     "multi_select": True},
+    {"question": "Anything else?", "header": "Notes"}]})
+
+
+def _ask_reply():
+    return _sse({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "q1", "function": {"name": "ask_user", "arguments": json.dumps(
+            {"questions": [{"question": q["question"], "header": q["header"],
+                            "options": [o["label"] for o in q["options"]],
+                            "multi_select": q["multi"]} for q in TUI_QS]})}}]}}]})
+
+
+def test_question_dialog_tabs_review_and_send():
+    async def t(pilot, app):
+        await _send(pilot, app, "set up formatting")
+        await _until(pilot, lambda: isinstance(app.screen, tui.QuestionScreen))
+        screen = app.screen
+        assert "Review" in _plain(screen.query_one("#qtabs", Static))
+        await pilot.press("down", "enter")          # Style: Spaces, moves on to Checks
+        assert screen.page == 1 and screen.selected[0] == ["Spaces"]
+        await pilot.press("1", "3")                 # Checks: lint + tests (quick picks)
+        assert screen.selected[1] == ["lint", "tests"]
+        await pilot.press("tab")                    # to Notes (free text only)
+        assert isinstance(screen.focused, Input)
+        await pilot.press(*"use ruff")              # digits/letters go into the box
+        await pilot.press("enter")                  # on to Review
+        assert screen.page == 3
+        review = _plain(screen.query_one("#review-body", Static))
+        assert "Spaces" in review and "lint, tests" in review and "use ruff" in review
+        await pilot.press("enter")                  # Send answers (focused)
+        await _until(pilot, lambda: not app.running)
+        tool_msg = [m for m in app.session.history if m["role"] == "tool"][0]["content"]
+        assert "- Style: Spaces" in tool_msg
+        assert "- Checks: lint, tests" in tool_msg
+        assert '- Notes: "use ruff" (their own words)' in tool_msg
+        assert "cyan" in str(app.tool_lines[-1].content.spans) or "Spaces" in _plain(app.tool_lines[-1])
+    _run([_ask_reply(), _text_reply("Set up with spaces and ruff.")], t)
+
+
+def test_question_dialog_own_words_replace_single_choice_and_left_moves_back():
+    async def t(pilot, app):
+        await _send(pilot, app, "go")
+        await _until(pilot, lambda: isinstance(app.screen, tui.QuestionScreen))
+        screen = app.screen
+        await pilot.press("enter")                  # Style: Tabs
+        assert screen.selected[0] == ["Tabs"]
+        await pilot.press("left")                   # back to Style
+        assert screen.page == 0
+        screen.query_one("#own0", Input).focus()
+        await pilot.press(*"two spaces")
+        assert screen.selected[0] == [] and screen.own[0] == "two spaces"
+        await pilot.press("left")                   # in the box: moves the cursor, not the tab
+        assert screen.page == 0
+    _run([_ask_reply(), _text_reply("ok")], t)
+
+
+def test_question_dialog_escape_closes_and_model_is_told():
+    async def t(pilot, app):
+        await _send(pilot, app, "go")
+        await _until(pilot, lambda: isinstance(app.screen, tui.QuestionScreen))
+        await pilot.press("escape")
+        await _until(pilot, lambda: not app.running)
+        tool_msg = [m for m in app.session.history if m["role"] == "tool"][0]["content"]
+        assert "closed the questions" in tool_msg
+        assert app.session.history[-1]["content"] == "Going with defaults."
+    _run([_ask_reply(), _text_reply("Going with defaults.")], t)

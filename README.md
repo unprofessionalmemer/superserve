@@ -133,7 +133,7 @@ windows. It shows the same numbers in a line under each reply:
 ```
 
 Both chats work the same way otherwise. The chat is a **full coding agent**, not just a chat. It talks to the local
-model with a tool set — `bash`, `read`, `write`, `edit`, `ls` — so it can run
+model with a tool set — `bash`, `read`, `write`, `edit`, `ls` and `ask_user` — so it can run
 commands, browse and edit files, and answer in text, like pi but without pi
 involved. `edit` replaces one exact snippet in a file, so the model can change a
 few lines without rewriting (and possibly mangling) the whole file.
@@ -152,6 +152,36 @@ few lines without rewriting (and possibly mangling) the whole file.
 - When there is nothing to show yet — the model is loading, or it is writing out
   a tool call such as a whole file — a `⋯ thinking 5s` / `⋯ preparing a tool
   call 12s` status counts up so you know it's still working.
+
+**SuperServe asks you when your request leaves a choice open.** If you ask
+for something that could go several ways, like "add a database" or "make a
+backup script", the agent can stop and ask first instead of guessing:
+
+```
+ ✓ Database   □ Language   □ Framework    Review
+ Which database would you like to add?
+ Pick one
+   ● 1. SQLite      file based, nothing to install
+   ○ 2. PostgreSQL
+   ○ 3. MongoDB
+ ┌──────────────────────────────────────────────┐
+ │ Or type your own answer, then Enter…         │
+ └──────────────────────────────────────────────┘
+```
+
+Each question has its own tab. Pick with ↑ ↓ and Enter or a number key, or
+type your own answer in the box. ← → or Tab move between tabs. The
+**Review** tab lists every answer, flags any you skipped, and sends them with
+Enter; you can go back and change anything first. Esc closes the questions
+without answering, and the agent then carries on with sensible defaults and
+says what it assumed. The inline chat asks the same questions one at a time
+(type a number, several like `1,3`, or your own words), then shows a review
+step where any answer can be changed. With no one to ask (`ask` in a script),
+the agent is told to go with defaults.
+
+In testing with qwen2.5-coder:14b, the agent asked on most open-ended requests
+it hadn't seen before (5 of 8) and never on specific ones (0 of 8), such as
+"create todo.txt containing buy milk".
 
 **SuperServe asks before it changes anything.** Before running a `bash`
 command, writing a file or editing one, it shows what it wants to do, as a

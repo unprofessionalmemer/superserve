@@ -52,7 +52,15 @@ def build_system(home=None, cwd=None):
         f"folder named on its own, like 'Documents' or 'Downloads', means \"{home}/<name>\". "
         "Use tools when the user asks you to inspect or modify code, files, or the "
         "system. To change part of an existing file, use the edit tool rather than "
-        "rewriting the whole file with write. The user may decline a tool call; if "
+        "rewriting the whole file with write. "
+        "Before starting a task that could be done in quite different ways the user "
+        "hasn't chosen between (which language, framework, library or database; "
+        "what to include; where things go), call the ask_user tool first with one to "
+        "three short questions and 2-4 options each, instead of guessing. For "
+        "example, 'add a database to my app' should first ask which database. Don't "
+        "ask when the request is already specific, when there is one obvious way, or "
+        "about things you can find out with the other tools. "
+        "The user may decline a tool call; if "
         "so, do not retry it, and ask what they would prefer instead. For ordinary "
         "questions, answer directly in text. After using a tool, briefly summarize "
         "what you did. Keep responses concise."
@@ -651,7 +659,8 @@ class _Renderer:
             self.stream.flush()
 
 
-def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None):
+def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None,
+               ask=None):
     """Run one full agent cycle: model -> (tool loop) -> final text.
 
     Streams the model's text to `out` (a _Renderer) as it is generated, and
@@ -665,7 +674,11 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     KeyboardInterrupt, like Ctrl+C. If `stats` (a dict) is given it is filled
     with the turn's timing, speed and token counts; a renderer with a
     stats(dict) method is sent them after each model call, and one with
-    progress(tokens, seconds) gets live updates while the model writes."""
+    progress(tokens, seconds) gets live updates while the model writes.
+
+    `ask(questions)` puts ask_user questions to the user and returns one
+    {"selected": [...], "own": str} per question, or None if they closed the
+    questions. Without it the model is told it can't ask right now."""
     on_text = out.text if out else None
     on_hold = (lambda: out.wait("preparing a tool call")) if out else None
     on_progress = getattr(out, "progress", None)
@@ -709,6 +722,10 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
             )
             if cancel:
                 cancel.check()
+            if name == "ask_user":
+                ok, output = _ask_user(args, ask, out)
+                history.append({"role": "tool", "tool_call_id": call_id, "content": output})
+                continue
             if confirm is None or confirm(name, args):
                 if cancel:
                     cancel.check()
@@ -742,8 +759,9 @@ class ChatSession:
     id it is saved under."""
 
     def __init__(self, model, host=DEFAULT_HOST, auto_approve=False, system=None,
-                 confirm=None, cwd=None):
+                 confirm=None, cwd=None, ask=None):
         import os
+        self.ask = ask
         self.model = model
         self.host = host
         self.cwd = cwd or os.getcwd()
@@ -871,6 +889,22 @@ def _handle_slash(cmd, session, say=None):
     say(f"  unknown command {cmd!r} [dim](try /help)[/]")
 
 
+def _ask_user(args, ask, out):
+    """Run an ask_user call: check the questions, ask, report back."""
+    try:
+        questions = tools.normalize_questions(args)
+    except ValueError as e:
+        output = f"Error: {e}"
+        if out:
+            out.tool_result("ask_user", False, output)
+        return False, output
+    answers = ask(questions) if ask else None
+    output = tools.format_answers(questions, answers, can_ask=ask is not None)
+    if out:
+        out.tool_result("ask_user", True, output)
+    return True, output
+
+
 def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=None):
     """Run the interactive chat in the terminal (rich + prompt_toolkit)."""
     from . import config, ui
@@ -879,6 +913,7 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
         model, host, system=system,
         confirm=make_confirm(auto_approve, input_fn=lambda _p="": ui.ask_permission(),
                              show_fn=ui.show_tool_request),
+        ask=ui.ask_questions,
     )
     if resume:
         session.load(resume)
@@ -920,7 +955,7 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
         try:
             with ui.safe_interrupts():
                 reply = agent_turn(session.host, session.model, session.history,
-                                   session.confirm, out, stats=turn_stats)
+                                   session.confirm, out, stats=turn_stats, ask=session.ask)
                 out.end()
             runtime = model_runtime(session.host, session.model)
             line = ui.stats_line(turn_stats, runtime)
@@ -959,6 +994,10 @@ def ask_once(model, prompt, host=DEFAULT_HOST, system=None, auto_approve=False):
     history.append({"role": "user", "content": prompt})
     import contextlib
     guard = contextlib.nullcontext()
+    ask = None
+    if sys.stdout.isatty() and sys.stdin.isatty():
+        from . import ui
+        ask = ui.ask_questions
     if sys.stdout.isatty():
         from . import ui
         out = ui.RichRenderer()
@@ -970,7 +1009,7 @@ def ask_once(model, prompt, host=DEFAULT_HOST, system=None, auto_approve=False):
         confirm = make_confirm(auto_approve)
     try:
         with guard:
-            reply = agent_turn(host, model, history, confirm, out)
+            reply = agent_turn(host, model, history, confirm, out, ask=ask)
     finally:
         out.end()
     return reply

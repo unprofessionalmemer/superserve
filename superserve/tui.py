@@ -28,7 +28,9 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
-from textual.widgets import Button, Markdown, Static, TextArea
+from textual.widgets import (Button, ContentSwitcher, Input, Markdown, OptionList, Static,
+                             TextArea)
+from textual.widgets.option_list import Option
 
 from . import chat, config, tools, ui
 
@@ -109,7 +111,7 @@ class TuiConfirm:
         holder = {"answer": None, "done": threading.Event()}
         self.app.events.append(("confirm", name, args, holder))
         while not holder["done"].wait(0.1):
-            if self.app.cancel is not None and self.app.cancel.is_set():
+            if self.app.closing or (self.app.cancel is not None and self.app.cancel.is_set()):
                 return False
         answer = holder["answer"]
         if answer == "always":
@@ -117,6 +119,21 @@ class TuiConfirm:
             self.app.call_from_thread(self.app.refresh_details)
             return True
         return answer == "yes"
+
+
+class TuiAsk:
+    """ask(questions) for agent_turn: opens the question dialog and waits."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def __call__(self, questions):
+        holder = {"answer": None, "done": threading.Event()}
+        self.app.events.append(("ask", questions, holder))
+        while not holder["done"].wait(0.1):
+            if self.app.closing or (self.app.cancel is not None and self.app.cancel.is_set()):
+                return None
+        return holder["answer"]
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +175,8 @@ class ToolLine(Static):
 def _result_summary(name, ok, output):
     output = (output or "").rstrip()
     lines = output.splitlines()
+    if name == "ask_user" and ok:
+        return ui.answers_summary(output), "cyan"
     if name == "read" and ok and lines:
         return f"read {max(len(lines) - 1, 0)} lines", "dim"
     if not lines:
@@ -273,6 +292,200 @@ class ConfirmScreen(ModalScreen):
         self.dismiss(answer)
 
 
+class QuestionScreen(ModalScreen):
+    """SuperServe asking you something: one tab per question plus a Review
+    tab. Pick options with ↑ ↓ and Enter (or 1-9), or type your own answer;
+    ← → or Tab move between tabs; the Review tab sends the answers."""
+
+    BINDINGS = [
+        Binding("tab", "next_tab", "Next", priority=True, show=False),
+        Binding("shift+tab", "prev_tab", "Previous", priority=True, show=False),
+        Binding("right", "next_tab", "Next", show=False),
+        Binding("left", "prev_tab", "Previous", show=False),
+        Binding("escape", "close", "Close", show=False),
+    ] + [Binding(str(n), f"pick({n})", show=False) for n in range(1, 10)]
+
+    def __init__(self, questions):
+        super().__init__()
+        self.questions = questions
+        self.selected = [[] for _ in questions]   # chosen labels, in order picked
+        self.own = ["" for _ in questions]
+        self.page = 0                            # len(questions) = the Review tab
+
+    # -- layout ----------------------------------------------------------------
+    def compose(self) -> ComposeResult:
+        with Vertical(id="qdialog"):
+            yield Static(id="qtabs")
+            with ContentSwitcher(initial="q0", id="qpages"):
+                for i, q in enumerate(self.questions):
+                    with Vertical(id=f"q{i}", classes="qpage"):
+                        yield Static(Text(q["question"], style="bold"), classes="qtext")
+                        if q["options"]:
+                            how = ("Pick any that apply (Enter toggles)" if q["multi"]
+                                   else "Pick one")
+                            yield Static(Text(how, style="dim"), classes="qhow")
+                            yield OptionList(*self._options(i), id=f"opts{i}")
+                        yield Input(placeholder="Or type your own answer, then Enter…",
+                                    id=f"own{i}")
+                with Vertical(id="review", classes="qpage"):
+                    yield Static(Text("Review your answers", style="bold"), classes="qtext")
+                    yield Static(id="review-body")
+                    with Horizontal(id="review-buttons"):
+                        yield Button(Text("Send answers"), id="send", variant="success")
+                        yield Button(Text("Cancel"), id="cancel")
+            yield Static(Text("↑ ↓ choose · Enter select · 1-9 quick pick · ← → or Tab "
+                              "switch tabs · Esc close without answering", style="dim"),
+                         id="qhelp")
+
+    def on_mount(self):
+        self._show(0)
+
+    # -- rendering ------------------------------------------------------------
+    def _answered(self, i):
+        return bool(self.selected[i] or self.own[i].strip())
+
+    def _options(self, i):
+        q = self.questions[i]
+        opts = []
+        for j, opt in enumerate(q["options"]):
+            chosen = opt["label"] in self.selected[i]
+            if q["multi"]:
+                mark = "☑" if chosen else "☐"
+            else:
+                mark = "●" if chosen else "○"
+            t = Text(f"{mark} ", style="green" if chosen else "dim")
+            t.append(f"{j + 1}. ", style="cyan")
+            t.append(opt["label"], style="bold")
+            if opt["description"]:
+                t.append("\n      " + opt["description"], style="dim")
+            opts.append(Option(t, id=f"o{j}"))
+        return opts
+
+    def _refresh_options(self, i):
+        if not self.questions[i]["options"]:
+            return
+        ol = self.query_one(f"#opts{i}", OptionList)
+        keep = ol.highlighted
+        ol.clear_options()
+        ol.add_options(self._options(i))
+        ol.highlighted = keep
+
+    def _render_tabs(self):
+        t = Text()
+        for i, q in enumerate(self.questions):
+            mark = "✓ " if self._answered(i) else "□ "
+            style = "reverse bold" if i == self.page else ("green" if self._answered(i) else "")
+            t.append(f" {mark}{q['header']} ", style=style)
+            t.append(" ")
+        style = "reverse bold" if self.page == len(self.questions) else "cyan"
+        t.append(" Review ", style=style)
+        self.query_one("#qtabs", Static).update(t)
+
+    def _render_review(self):
+        from . import tools
+        table = Table(box=None, padding=(0, 2), show_header=False)
+        table.add_column(style="bold", no_wrap=True)
+        table.add_column()
+        for i, q in enumerate(self.questions):
+            ans = tools.answer_text(q, {"selected": self.selected[i], "own": self.own[i]})
+            table.add_row(Text(q["header"]),
+                          Group(Text(q["question"], style="dim"),
+                                Text(ans) if ans else Text("(not answered)", style="yellow")))
+        missing = sum(1 for i in range(len(self.questions)) if not self._answered(i))
+        note = (Text(f"\n{missing} not answered; SuperServe will use its own judgement there. "
+                     "← to go back and answer.", style="yellow") if missing else
+                Text("\nEnter sends these answers.", style="dim"))
+        self.query_one("#review-body", Static).update(Group(table, note))
+
+    def _show(self, page):
+        self.page = max(0, min(page, len(self.questions)))
+        switcher = self.query_one("#qpages", ContentSwitcher)
+        if self.page == len(self.questions):
+            switcher.current = "review"
+            self._render_review()
+            self.query_one("#send", Button).focus()
+        else:
+            switcher.current = f"q{self.page}"
+            q = self.questions[self.page]
+            if q["options"]:
+                ol = self.query_one(f"#opts{self.page}", OptionList)
+                if ol.highlighted is None:
+                    ol.highlighted = 0
+                ol.focus()
+            else:
+                self.query_one(f"#own{self.page}", Input).focus()
+        self._render_tabs()
+
+    # -- answering ------------------------------------------------------------
+    def _choose(self, i, j):
+        q = self.questions[i]
+        label = q["options"][j]["label"]
+        if q["multi"]:
+            if label in self.selected[i]:
+                self.selected[i].remove(label)
+            else:
+                self.selected[i].append(label)
+            self._refresh_options(i)
+            self._render_tabs()
+        else:
+            self.selected[i] = [label]
+            self.own[i] = ""
+            self.query_one(f"#own{i}", Input).value = ""
+            self._refresh_options(i)
+            self._show(i + 1)  # single choice: straight on to the next tab
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected):
+        i = int(event.option_list.id[4:])
+        self._choose(i, event.option_index)
+
+    def on_input_changed(self, event: Input.Changed):
+        i = int(event.input.id[3:])
+        self.own[i] = event.value
+        if event.value.strip() and not self.questions[i]["multi"] and self.selected[i]:
+            self.selected[i] = []  # your own words replace a single choice
+            self._refresh_options(i)
+        self._render_tabs()
+
+    def on_input_submitted(self, event: Input.Submitted):
+        i = int(event.input.id[3:])
+        if event.value.strip():
+            self._show(i + 1)
+
+    def on_button_pressed(self, event: Button.Pressed):
+        if event.button.id == "send":
+            self.dismiss([{"selected": list(self.selected[i]), "own": self.own[i].strip()}
+                          for i in range(len(self.questions))])
+        else:
+            self.dismiss(None)
+
+    # -- keys ------------------------------------------------------------------
+    def _typing(self):
+        return isinstance(self.focused, Input)
+
+    def action_next_tab(self):
+        self._show(self.page + 1)
+
+    def action_prev_tab(self):
+        self._show(self.page - 1)
+
+    def check_action(self, action, parameters):
+        # While typing in the answer box, digits are text, not quick picks.
+        # (← → are handled by the box itself, so they move the cursor there.)
+        if action == "pick" and self._typing():
+            return False
+        return True
+
+    def action_pick(self, n):
+        if self.page >= len(self.questions):
+            return
+        q = self.questions[self.page]
+        if 1 <= n <= len(q["options"]):
+            self._choose(self.page, n - 1)
+
+    def action_close(self):
+        self.dismiss(None)
+
+
 # ---------------------------------------------------------------------------
 # The app
 # ---------------------------------------------------------------------------
@@ -310,6 +523,19 @@ class SuperServeApp(App):
     #dialog-body { height: auto; max-height: 30; }
     #dialog-buttons { height: auto; margin: 1 0 0 0; align: center middle; }
     #dialog-buttons Button { margin: 0 1; }
+    QuestionScreen { align: center middle; }
+    #qdialog { width: 90%; max-width: 100; height: auto; max-height: 90%;
+               border: thick $accent; background: $surface; padding: 0 1; }
+    #qtabs { height: 1; margin: 0 0 1 0; }
+    #qpages { height: auto; }
+    .qpage { height: auto; }
+    .qtext { margin: 0 0 1 0; }
+    .qhow { margin: 0; }
+    #qdialog OptionList { height: auto; max-height: 16; margin: 0 0 1 0; }
+    #qdialog Input { margin: 0 0 1 0; }
+    #review-buttons { height: auto; margin: 1 0 0 0; align: center middle; }
+    #review-buttons Button { margin: 0 1; }
+    #qhelp { margin: 0; }
     """
 
     BINDINGS = [
@@ -326,7 +552,8 @@ class SuperServeApp(App):
                  system=None):
         super().__init__()
         self.confirm = TuiConfirm(self, auto_approve)
-        self.session = chat.ChatSession(model, host, system=system, confirm=self.confirm)
+        self.session = chat.ChatSession(model, host, system=system, confirm=self.confirm,
+                                        ask=TuiAsk(self))
         self.resume = resume
         if resume:
             self.session.load(resume)
@@ -346,6 +573,7 @@ class SuperServeApp(App):
         self.started = datetime.now()
         self.history = config.load_input_history()
         self._draining = False
+        self.closing = False  # set on exit, so a waiting agent thread lets go
 
     # -- layout ------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -412,6 +640,8 @@ class SuperServeApp(App):
             left.append(f" · {tps:.1f} tok/s · {self.live_tokens} tokens", style="dim")
         elif self.state == "confirm":
             left.append("waiting for your answer", style="yellow")
+        elif self.state == "question":
+            left.append("SuperServe has a question for you", style="cyan")
         else:
             left.append("ready", style="green")
             if self.last_stats.get("seconds"):
@@ -603,6 +833,15 @@ class SuperServeApp(App):
                         holder["done"].set()
                         self.set_state("wait", f"running {name}")
                     self.push_screen(ConfirmScreen(name, args), answered)
+                elif kind == "ask":
+                    _, questions, holder = event
+                    self.set_state("question")
+
+                    def answered_q(answers, holder=holder):
+                        holder["answer"] = answers
+                        holder["done"].set()
+                        self.set_state("wait", "thinking")
+                    self.push_screen(QuestionScreen(questions), answered_q)
                 elif kind == "stats":
                     self.last_stats = event[1]
                     self.refresh_details()
@@ -623,6 +862,8 @@ class SuperServeApp(App):
 
     def _record_activity(self, name, args):
         summary = f"{name} {ui._summarize_args(name, args)}"
+        if name == "ask_user":
+            summary = "asked: " + ui._summarize_args(name, args)
         self.activity.append(("…", "dim", summary))
         path = args.get("path")
         if path and name in ("read", "write", "edit"):
@@ -763,7 +1004,8 @@ class SuperServeApp(App):
         self.set_state("wait", "thinking" if loaded_before else "loading the model")
         try:
             reply = chat.agent_turn(session.host, session.model, session.history,
-                                    self.confirm, out, cancel=self.cancel, stats=turn_stats)
+                                    self.confirm, out, cancel=self.cancel, stats=turn_stats,
+                                    ask=session.ask)
             if reply is None:
                 out.line("Hit the limit of tool steps for one message; say \"continue\" "
                          "to keep going.")
@@ -787,7 +1029,7 @@ class SuperServeApp(App):
 
     # -- actions --------------------------------------------------------------------
     def action_stop(self):
-        if not self.running or isinstance(self.screen, ConfirmScreen):
+        if not self.running or isinstance(self.screen, (ConfirmScreen, QuestionScreen)):
             raise SkipAction()  # let the input / approval dialog handle the key
         if self.cancel is not None:
             self.cancel.trigger()
@@ -817,9 +1059,20 @@ class SuperServeApp(App):
         await self._slash("/clear")
 
     async def action_quit(self):
+        self.exit()
+
+    def exit(self, *args, **kwargs):
+        # Release an agent thread that is waiting for a reply, an approval or
+        # answers, however the app is closing.
+        self.closing = True
         if self.cancel is not None:
             self.cancel.trigger()
-        self.exit()
+        super().exit(*args, **kwargs)
+
+    def on_unmount(self):
+        self.closing = True
+        if self.cancel is not None:
+            self.cancel.trigger()
 
 
 def _until(iso):

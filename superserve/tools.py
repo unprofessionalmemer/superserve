@@ -96,6 +96,149 @@ TOOL_DEFINITIONS = [
 ]
 
 
+ASK_USER_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": "ask_user",
+        "description": (
+            "Ask the user multiple-choice questions BEFORE you start writing code or "
+            "files, whenever their request leaves open a choice that changes the result: "
+            "which language, framework, library or database; what features to include; "
+            "how something should behave; where files go. Requests like 'set up a "
+            "project', 'make a backup script', 'write a web server' or 'add a database' "
+            "leave such choices open, so ask first. Give 1-3 questions with 2-4 short "
+            "options each; the user can also type their own answer. Don't ask when the "
+            "request is already specific, or about things you can look up with the "
+            "other tools."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "description": "1 to 4 questions",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string", "description": "the full question"},
+                            "header": {"type": "string",
+                                       "description": "very short tab label, 1-2 words, "
+                                                      "max 12 characters, e.g. 'Database'"},
+                            "options": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": {"type": "string"},
+                                        "description": {"type": "string"},
+                                    },
+                                    "required": ["label"],
+                                },
+                            },
+                            "multi_select": {"type": "boolean",
+                                             "description": "true if several options can be picked"},
+                        },
+                        "required": ["question", "header", "options"],
+                    },
+                },
+            },
+            "required": ["questions"],
+        },
+    },
+}
+
+TOOL_DEFINITIONS.append(ASK_USER_DEFINITION)
+
+
+# ---------------------------------------------------------------------------
+# ask_user: checking what the model sent, and reporting the answers back
+# ---------------------------------------------------------------------------
+
+MAX_QUESTIONS = 4
+MAX_OPTIONS = 6
+
+
+def normalize_questions(args):
+    """Turn ask_user arguments into a clean list of questions:
+    [{"question", "header", "options": [{"label", "description"}], "multi"}].
+
+    Small models get nested JSON slightly wrong, so this accepts a single
+    question at the top level, options given as plain strings, and a few
+    alternative key names. Raises ValueError with a message for the model if
+    there is nothing usable."""
+    if not isinstance(args, dict):
+        raise ValueError("ask_user needs an object with a 'questions' list")
+    questions = args.get("questions")
+    if questions is None and ("question" in args or "options" in args):
+        questions = [args]
+    if isinstance(questions, dict):
+        questions = [questions]
+    if isinstance(questions, str):
+        questions = [{"question": questions}]
+    if not isinstance(questions, list) or not questions:
+        raise ValueError("ask_user needs a 'questions' list with 1 to 4 questions")
+
+    clean = []
+    for number, q in enumerate(questions[:MAX_QUESTIONS], 1):
+        if isinstance(q, str):
+            q = {"question": q}
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("question") or q.get("text") or q.get("prompt") or "").strip()
+        if not text:
+            continue
+        options = []
+        for o in q.get("options") or q.get("choices") or []:
+            if isinstance(o, dict):
+                label = str(o.get("label") or o.get("text") or o.get("value") or "").strip()
+                desc = str(o.get("description") or o.get("detail") or "").strip()
+            else:
+                label, desc = str(o).strip(), ""
+            if label and label not in [x["label"] for x in options]:
+                options.append({"label": label, "description": desc})
+        header = str(q.get("header") or "").strip() or f"Question {number}"
+        if len(header) > 16:
+            header = header[:15] + "…"
+        multi = q.get("multi_select", q.get("multiSelect", q.get("multiple", False)))
+        clean.append({
+            "question": text,
+            "header": header,
+            "options": options[:MAX_OPTIONS],
+            "multi": bool(multi) if not isinstance(multi, str) else multi.lower() == "true",
+        })
+    if not clean:
+        raise ValueError("each question needs a 'question' text (and ideally 2-4 'options')")
+    return clean
+
+
+def answer_text(question, answer):
+    """One question's answer as text: selected labels and/or the user's own words."""
+    if not answer:
+        return None
+    parts = list(answer.get("selected") or [])
+    own = (answer.get("own") or "").strip()
+    if own:
+        parts.append(f'"{own}" (their own words)')
+    return ", ".join(parts) if parts else None
+
+
+def format_answers(questions, answers, can_ask=True):
+    """The tool result the model sees. answers: one {"selected": [...],
+    "own": str} per question, or None if the user dismissed the questions."""
+    if not can_ask:
+        return ("The user can't be asked right now (no terminal). Continue with "
+                "sensible defaults and say briefly which ones you assumed.")
+    if answers is None:
+        return ("The user closed the questions without answering. Continue with "
+                "sensible defaults and say briefly which ones you assumed, or ask in "
+                "plain text if you really can't continue.")
+    lines = ["The user answered:"]
+    for q, a in zip(questions, answers):
+        text = answer_text(q, a)
+        lines.append(f"- {q['header']}: {text if text else '(skipped this question)'}")
+    lines.append("Use these answers; don't ask the same thing again.")
+    return "\n".join(lines)
+
+
 # Tools that change the system or files. The agent asks before running these
 # unless the user opted into auto-approval.
 MUTATING_TOOLS = frozenset({"bash", "write", "edit"})

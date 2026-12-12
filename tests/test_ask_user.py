@@ -1,0 +1,159 @@
+"""Tests for the ask_user tool: checking questions, the agent loop, and the
+inline question flow."""
+import io
+import json
+from unittest import mock
+
+import pytest
+from rich.console import Console
+
+from superserve import chat, tools, ui
+
+
+# ---- normalize_questions ----
+
+def test_full_form():
+    qs = tools.normalize_questions({"questions": [
+        {"question": "Which database?", "header": "Database", "multi_select": False,
+         "options": [{"label": "SQLite", "description": "file based"}, {"label": "Postgres"}]}]})
+    assert qs == [{"question": "Which database?", "header": "Database", "multi": False,
+                   "options": [{"label": "SQLite", "description": "file based"},
+                               {"label": "Postgres", "description": ""}]}]
+
+
+def test_forgiving_forms():
+    qs = tools.normalize_questions({"question": "Tabs or spaces?", "options": ["Tabs", "Spaces"]})
+    assert qs[0]["options"][1]["label"] == "Spaces"
+    assert qs[0]["header"] == "Question 1"
+    qs = tools.normalize_questions({"questions": {"text": "Name?", "choices": [{"text": "a"}],
+                                                  "multiSelect": "true"}})
+    assert qs[0]["question"] == "Name?" and qs[0]["multi"] is True
+    qs = tools.normalize_questions({"questions": ["What should the file be called?"]})
+    assert qs[0]["options"] == []
+
+
+def test_limits_and_errors():
+    many = {"questions": [{"question": f"q{i}", "options": [str(j) for j in range(9)]}
+                          for i in range(6)]}
+    qs = tools.normalize_questions(many)
+    assert len(qs) == 4 and len(qs[0]["options"]) == 6
+    with pytest.raises(ValueError):
+        tools.normalize_questions({})
+    with pytest.raises(ValueError):
+        tools.normalize_questions({"questions": [{"options": ["a"]}]})
+
+
+def test_format_answers():
+    qs = tools.normalize_questions({"questions": [
+        {"question": "A?", "header": "Alpha", "options": ["x", "y"]},
+        {"question": "B?", "header": "Beta", "options": ["p", "q"], "multi_select": True},
+        {"question": "C?", "header": "Gamma"}]})
+    text = tools.format_answers(qs, [{"selected": ["y"], "own": ""},
+                                     {"selected": ["p", "q"], "own": "and r"},
+                                     None])
+    assert "- Alpha: y" in text
+    assert '- Beta: p, q, "and r" (their own words)' in text
+    assert "- Gamma: (skipped this question)" in text
+    assert "closed the questions" in tools.format_answers(qs, None)
+    assert "can't be asked" in tools.format_answers(qs, None, can_ask=False)
+
+
+# ---- agent loop ----
+
+def _sse(*events):
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+    return io.BytesIO(body.encode())
+
+
+def _ask_call(args):
+    return _sse({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "q1", "function": {"name": "ask_user", "arguments": json.dumps(args)}}]}}]})
+
+
+def _text(t):
+    return _sse({"choices": [{"delta": {"content": t}}]})
+
+
+ARGS = {"questions": [{"question": "Which style?", "header": "Style", "options": ["Tabs", "Spaces"]}]}
+
+
+def _turn(ask, replies):
+    replies = list(replies)
+    history = [{"role": "user", "content": "format my code"}]
+    with mock.patch.object(chat, "_open", lambda url, payload: replies.pop(0)):
+        reply = chat.agent_turn("http://h", "m", history, ask=ask)
+    return reply, history
+
+
+def test_agent_asks_and_sends_answers_back():
+    seen = {}
+
+    def ask(questions):
+        seen["q"] = questions
+        return [{"selected": ["Spaces"], "own": ""}]
+
+    reply, history = _turn(ask, [_ask_call(ARGS), _text("Using spaces.")])
+    assert seen["q"][0]["header"] == "Style"
+    tool_msg = [m for m in history if m["role"] == "tool"][0]
+    assert "- Style: Spaces" in tool_msg["content"]
+    assert reply == "Using spaces."
+
+
+def test_agent_without_asker_is_told_to_use_defaults():
+    reply, history = _turn(None, [_ask_call(ARGS), _text("Assuming spaces.")])
+    tool_msg = [m for m in history if m["role"] == "tool"][0]
+    assert "can't be asked" in tool_msg["content"]
+
+
+def test_ask_user_never_needs_approval():
+    asked = []
+    confirm = lambda name, args: asked.append(name) or False
+    replies = [_ask_call(ARGS), _text("ok")]
+    history = [{"role": "user", "content": "x"}]
+    with mock.patch.object(chat, "_open", lambda url, payload: replies.pop(0)):
+        chat.agent_turn("http://h", "m", history, confirm=confirm,
+                        ask=lambda qs: [{"selected": ["Tabs"], "own": ""}])
+    assert asked == []
+
+
+def test_bad_questions_go_back_to_the_model_as_an_error():
+    reply, history = _turn(lambda qs: pytest.fail("should not ask"),
+                           [_ask_call({"questions": []}), _text("sorry")])
+    tool_msg = [m for m in history if m["role"] == "tool"][0]
+    assert tool_msg["content"].startswith("Error:")
+
+
+# ---- inline flow ----
+
+QS = tools.normalize_questions({"questions": [
+    {"question": "Which style?", "header": "Style", "options": ["Tabs", "Spaces"]},
+    {"question": "Which checks?", "header": "Checks", "options": ["lint", "types", "tests"],
+     "multi_select": True}]})
+
+
+def _inline(*inputs):
+    feed = iter(inputs)
+    con = Console(file=io.StringIO(), width=100, color_system=None)
+    result = ui.ask_questions(QS, con=con, input_fn=lambda prompt: next(feed))
+    return result, con.file.getvalue()
+
+
+def test_inline_pick_numbers_and_review_then_send():
+    answers, out = _inline("2", "1,3", "")
+    assert answers == [{"selected": ["Spaces"], "own": ""},
+                       {"selected": ["lint", "tests"], "own": ""}]
+    assert "Review your answers" in out and "question 2 of 2" in out
+
+
+def test_inline_own_answer_and_change_from_review():
+    answers, out = _inline("1", "", "1", "use two spaces", "")
+    assert answers[0] == {"selected": [], "own": "use two spaces"}  # changed on review
+    assert answers[1] is None                                       # skipped
+    assert "(skipped)" in out
+
+
+def test_inline_rejects_bad_numbers_and_can_cancel():
+    answers, out = _inline("7", "1,2", "1", "", "c")
+    assert answers is None
+    assert "pick a number from 1 to 2" in out
+    assert "this question takes one answer" in out
