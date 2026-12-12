@@ -85,6 +85,13 @@ whole file. It keeps conversation memory and slash commands:
 /help    /clear    /model    /auto    /exit (or Ctrl+D)
 ```
 
+Answers **stream** as the model writes them, so text appears word by word
+instead of all at once at the end. Press **Ctrl+C** while SuperServe is
+answering to stop the reply and get your prompt back. When there is nothing
+to show yet — the model is loading, or it is writing out a tool call such as a
+whole file — a `⋯ thinking 5s` / `⋯ preparing a tool call 12s` status line
+counts up so you know it is still working. Raw tool-call JSON is never shown.
+
 **SuperServe asks before it changes anything.** Before running a `bash`
 command, writing a file or editing one, it shows you what it wants to do and
 waits for an answer:

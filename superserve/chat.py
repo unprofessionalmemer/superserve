@@ -8,6 +8,8 @@ results back, and streams the final answer.
 
 import json
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -22,6 +24,7 @@ CYAN = "\033[36m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
 BOLD = "\033[1m"
+DIM = "\033[2m"
 RESET = "\033[0m"
 
 DEFAULT_SYSTEM = (
@@ -66,25 +69,24 @@ def _c(*codes):
     return ("".join(codes), RESET)
 
 
-def _make_request(model, messages, tools_enabled):
+def _make_request(model, messages, tools_enabled, stream=True):
     """Build the request payload sent to Ollama's OpenAI-compatible API."""
-    payload = {"model": model, "messages": messages, "stream": False}
+    payload = {"model": model, "messages": messages, "stream": stream}
     if tools_enabled:
         payload["tools"] = tools.get_tool_definitions()
     return payload
 
 
-def _post(url, payload):
-    """POST JSON, return parsed JSON or raise RuntimeError."""
+def _open(url, payload):
+    """POST JSON and return the open response, or raise RuntimeError."""
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=900) as resp:
-            return json.loads(resp.read().decode())
+        return urllib.request.urlopen(req, timeout=900)
     except urllib.error.HTTPError as e:
         try:
             msg = json.loads(e.read().decode()).get("error", {}).get("message", str(e))
@@ -92,7 +94,152 @@ def _post(url, payload):
             msg = str(e)
         raise RuntimeError(f"API error {e.code}: {msg}") from e
     except urllib.error.URLError as e:
-        raise RuntimeError(f"Could not reach {DEFAULT_HOST} ({e.reason}). Run `superserve up`.") from e
+        raise RuntimeError(f"Could not reach {url} ({e.reason}). Run `superserve up`.") from e
+
+
+def _sse_events(resp):
+    """Yield each decoded JSON event from a server-sent-events response."""
+    for raw in resp:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            yield json.loads(data)
+        except json.JSONDecodeError:
+            continue
+
+
+# Keys that open an inline JSON tool call, e.g. {"name": "bash", "arguments": ...}
+_TOOL_KEYS = ("name", "arguments", "parameters", "args")
+
+
+def _tool_call_start(held):
+    """Decide whether text the model is emitting may be an inline tool call.
+
+    Returns "maybe" (too early to tell), "likely" (it opens like a tool call:
+    keep holding it back until the message ends) or "no" (ordinary text, safe
+    to show). Handles ```json fences and whitespace around the brace."""
+    s = held.lstrip()
+    if not s:
+        return "maybe"
+    if s[0] == "`":
+        if len(s) < 3:
+            return "maybe" if "```".startswith(s) else "no"
+        if not s.startswith("```"):
+            return "no"
+        s = s[3:]
+        if "json".startswith(s):
+            return "maybe"
+        if s.startswith("json"):
+            s = s[4:]
+    s = "".join(s.split())
+    if not s:
+        return "maybe"
+    if s[0] != "{":
+        return "no"
+    if len(s) == 1:
+        return "maybe"
+    if s[1] != '"':
+        return "no"
+    key = s[2:]
+    if '"' in key:
+        return "likely" if key.split('"', 1)[0] in _TOOL_KEYS else "no"
+    return "maybe" if any(k.startswith(key) for k in _TOOL_KEYS) else "no"
+
+
+class _ContentStreamer:
+    """Pass streamed text to `emit` as it arrives, except anything that might
+    be an inline JSON tool call: that is held back until the message ends, so
+    raw tool-call JSON never flashes on screen."""
+
+    def __init__(self, emit, on_hold=None):
+        self.emit = emit
+        self.on_hold = on_hold  # called once when a tool call is being held back
+        self.held = ""
+        self.mode = "live"  # live | maybe | likely
+
+    def feed(self, frag):
+        if self.mode == "likely":
+            self.held += frag
+            return
+        out = []
+        for i, ch in enumerate(frag):
+            if self.mode == "live":
+                if ch in "{`":
+                    self.mode, self.held = "maybe", ch
+                else:
+                    out.append(ch)
+                continue
+            self.held += ch
+            state = _tool_call_start(self.held)
+            if state == "no":
+                out.append(self.held)
+                self.mode, self.held = "live", ""
+            elif state == "likely":
+                self.mode = "likely"
+                self.held += frag[i + 1:]
+                if self.on_hold:
+                    self.on_hold()
+                break
+        if out:
+            self.emit("".join(out))
+
+    def finish(self, discard):
+        """End of message: show held-back text unless it was a tool call."""
+        if self.held and not discard:
+            self.emit(self.held)
+        self.held, self.mode = "", "live"
+
+
+def _stream_chat(url, payload, on_text=None, on_hold=None):
+    """Send a streaming chat request; return a non-streaming-shaped response.
+
+    Text is passed to on_text as it arrives (held back where it may be an
+    inline tool call). Structured tool-call deltas are reassembled by index.
+    The returned dict has the same shape as a "stream": false response, with
+    any inline tool calls already moved into message.tool_calls."""
+    streamer = _ContentStreamer(on_text, on_hold) if on_text else None
+    content = []
+    calls = {}
+    with _open(url, payload) as resp:
+        for event in _sse_events(resp):
+            choices = event.get("choices") or [{}]
+            delta = choices[0].get("delta") or {}
+            frag = delta.get("content")
+            if frag:
+                content.append(frag)
+                if streamer:
+                    streamer.feed(frag)
+            if delta.get("tool_calls") and on_hold:
+                on_hold()
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(tc.get("index", len(calls)),
+                                        {"id": None, "name": "", "arguments": ""})
+                slot["id"] = tc.get("id") or slot["id"]
+                fn = tc.get("function") or {}
+                slot["name"] += fn.get("name") or ""
+                args = fn.get("arguments")
+                if isinstance(args, (dict, list)):
+                    args = json.dumps(args)
+                slot["arguments"] += args or ""
+
+    message = {"role": "assistant", "content": "".join(content) or None}
+    if calls:
+        message["tool_calls"] = [
+            {"id": c["id"] or _new_call_id(), "type": "function",
+             "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
+            for _, c in sorted(calls.items())
+        ]
+    response = {"choices": [{"message": message}]}
+    found = _extract_tool_calls(response)
+    if streamer:
+        # Inline tool-call JSON is cleared from content by _extract_tool_calls.
+        streamer.finish(discard=bool(found) and message.get("content") is None)
+    response["_calls"] = found
+    return response
 
 
 def _extract_tool_calls(response):
@@ -184,47 +331,6 @@ def _all_inline_tool_calls(text):
     return calls
 
 
-def _stream_render(host, model, messages):
-    """Send a streaming request and return the concatenated text. Streams to
-    stdout for a nicer feel when tools are not involved in this turn."""
-    url = f"{host}/v1/chat/completions"
-    payload = {"model": model, "messages": messages, "stream": True}
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-        method="POST",
-    )
-    parts = []
-    with urllib.request.urlopen(req, timeout=900) as resp:
-        buffer = ""
-        while True:
-            chunk = resp.read(4096).decode("utf-8", errors="replace")
-            if not chunk:
-                break
-            buffer += chunk
-            while "\n" in buffer:
-                line, buffer = buffer.split("\n", 1)
-                line = line.strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    d = json.loads(data)
-                    delta = (d.get("choices") or [{}])[0].get("delta") or {}
-                    frag = delta.get("content")
-                    if frag:
-                        sys.stdout.write(frag)
-                        sys.stdout.flush()
-                        parts.append(frag)
-                except json.JSONDecodeError:
-                    continue
-    print()
-    return "".join(parts)
-
-
 DECLINED_MESSAGE = "The user declined to run this tool call. Do not retry it."
 
 
@@ -283,18 +389,128 @@ def make_confirm(auto_approve=False, input_fn=input, interactive=None):
     return confirm
 
 
-def agent_turn(host, model, history, confirm=None):
+class _Renderer:
+    """Writes the agent's streamed reply and its tool activity to stdout,
+    keeping tool lines on their own lines and showing a prefix before text.
+
+    While waiting on the model with nothing to show (loading, or a tool call
+    being generated), a "⋯ thinking 5s" status line appears after a second
+    and is cleared as soon as output arrives. Only on a terminal."""
+
+    DELAY = 1.0  # seconds of silence before the status line appears
+
+    def __init__(self, prefix="", stream=None, status=None):
+        self.prefix = prefix
+        self.stream = stream or sys.stdout
+        self.at_line_start = True
+        self.need_prefix = True  # show the prefix before each block of text
+        self.wrote_text = False
+        self._lock = threading.Lock()
+        self._label = None       # status label while waiting, else None
+        self._since = 0.0
+        self._shown = None       # status text currently on screen
+        self._thread = None
+        if status is None:
+            status = hasattr(self.stream, "isatty") and self.stream.isatty()
+        self._status = status
+
+    # -- waiting status --------------------------------------------------
+    def wait(self, label="thinking"):
+        """Start (or relabel) the waiting status; cleared by the next output."""
+        if not self._status:
+            return
+        with self._lock:
+            if self._label is None:
+                self._since = time.monotonic()
+            self._label = label
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._tick, daemon=True)
+            self._thread.start()
+
+    def _tick(self):
+        while True:
+            time.sleep(0.25)
+            with self._lock:
+                if self._thread is None:
+                    return
+                if self._label is None:
+                    continue
+                elapsed = time.monotonic() - self._since
+                if elapsed < self.DELAY:
+                    continue
+                if not self._shown and not self.at_line_start:
+                    self.stream.write("\n")
+                    self.at_line_start = True
+                    self.need_prefix = True
+                status = f"⋯ {self._label} {int(elapsed)}s"
+                if self._shown == status:
+                    continue  # unchanged; don't redraw
+                d, dr = _c(DIM)
+                self.stream.write(f"\r\033[K  {d}{status}{dr}")
+                self.stream.flush()
+                self._shown = status
+
+    def _clear(self):
+        """Erase the status line (call with the lock held)."""
+        self._label = None
+        if self._shown:
+            self.stream.write("\r\033[K")
+            self._shown = None
+
+    # -- output ------------------------------------------------------------
+    def text(self, frag):
+        if not frag:
+            return
+        with self._lock:
+            self._clear()
+            if self.need_prefix:
+                if not self.at_line_start:
+                    self.stream.write("\n")
+                self.stream.write(self.prefix)
+                self.need_prefix = False
+            self.stream.write(frag)
+            self.stream.flush()
+            self.at_line_start = frag.endswith("\n")
+            self.wrote_text = True
+
+    def line(self, text):
+        with self._lock:
+            self._clear()
+            if not self.at_line_start:
+                self.stream.write("\n")
+            self.stream.write(text + "\n")
+            self.stream.flush()
+            self.at_line_start = True
+            self.need_prefix = True
+
+    def end(self):
+        with self._lock:
+            self._clear()
+            self._thread = None  # stops the status thread
+            if not self.at_line_start:
+                self.stream.write("\n")
+                self.at_line_start = True
+            self.stream.flush()
+
+
+def agent_turn(host, model, history, confirm=None, out=None):
     """Run one full agent cycle: model -> (tool loop) -> final text.
 
-    Appends assistant tool-call + tool-result message pairs to `history`, then
-    returns the final assistant text (or None if capping out). `confirm` is
-    called as confirm(name, args) before each tool runs; if it returns False
-    the tool is skipped and the model is told the user declined. With no
-    confirm callback every tool runs."""
-    messages = history
+    Streams the model's text to `out` (a _Renderer) as it is generated, and
+    reports tool calls there too. Appends assistant tool-call + tool-result
+    message pairs to `history`, then returns the final assistant text (or
+    None if capping out). `confirm` is called as confirm(name, args) before
+    each tool runs; if it returns False the tool is skipped and the model is
+    told the user declined. With no confirm callback every tool runs."""
+    on_text = out.text if out else None
+    on_hold = (lambda: out.wait("preparing a tool call")) if out else None
+    say = out.line if out else (lambda text: print(text, flush=True))
     for _ in range(MAX_AGENT_TURNS):
-        response = _post(f"{host}/v1/chat/completions", _make_request(model, messages, True))
-        calls = _extract_tool_calls(response)
+        if out:
+            out.wait("thinking")
+        response = _stream_chat(f"{host}/v1/chat/completions",
+                                _make_request(model, history, True), on_text, on_hold)
+        calls = response["_calls"]
         if not calls:
             # No tool call: this is the final answer. Append assistant message.
             content = response["choices"][0]["message"].get("content") or ""
@@ -303,7 +519,7 @@ def agent_turn(host, model, history, confirm=None):
 
         # Execute all tool calls found in this response, in order.
         for name, args, call_id in calls:
-            print(f"  ⚙ {name} {json.dumps(args)}", flush=True)
+            say(f"  ⚙ {name} {json.dumps(args)}")
             history.append(
                 {
                     "role": "assistant",
@@ -317,7 +533,7 @@ def agent_turn(host, model, history, confirm=None):
             if confirm is None or confirm(name, args):
                 ok, output = tools.run_tool(name, args)
             else:
-                print("  ✗ declined", flush=True)
+                say("  ✗ declined")
                 output = DECLINED_MESSAGE
             history.append({"role": "tool", "tool_call_id": call_id, "content": output})
     return None  # hit the turn cap
@@ -359,18 +575,21 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False):
             _handle_slash(prompt_text, history, model, confirm)
             continue
 
+        before = len(history)
         history.append({"role": "user", "content": prompt_text})
         g, gr = _c(GREEN)
-        print(f"{g}SuperServe{gr} › ", end="", flush=True)
+        out = _Renderer(prefix=f"{g}SuperServe{gr} › ")
         try:
-            reply = agent_turn(host, model, history, confirm)
-            if reply:
-                print(reply, flush=True)
-            else:
-                print("  (Hit the agent turn limit; let me continue if you like.)", flush=True)
+            reply = agent_turn(host, model, history, confirm, out)
+            if reply is None:
+                out.line("  (Hit the agent turn limit; let me continue if you like.)")
+        except KeyboardInterrupt:
+            out.line("  (stopped)")
+            del history[before:]  # forget the interrupted exchange
         except RuntimeError as e:
-            print(f"\n  ⚠  {e}")
-            history.pop()  # drop the user message so they can retry
+            out.line(f"  ⚠  {e}")
+            del history[before:]  # drop the user message so they can retry
+        out.end()
         print()
 
 
@@ -388,6 +607,7 @@ def _handle_slash(cmd, history, model, confirm=None):
             "  /model           show current model\n"
             "  /auto            toggle asking before commands and file changes\n"
             "  /exit, /quit     leave the chat\n"
+            "  Ctrl+C while SuperServe is answering stops the reply\n"
         )
         return
     if c == "/clear":
@@ -422,8 +642,9 @@ def ask_once(model, prompt, host=DEFAULT_HOST, system=None, auto_approve=False):
     if effective_system:
         history.append({"role": "system", "content": effective_system})
     history.append({"role": "user", "content": prompt})
-    reply = agent_turn(host, model, history, make_confirm(auto_approve))
-    print(reply or "")
+    out = _Renderer()
+    agent_turn(host, model, history, make_confirm(auto_approve), out)
+    out.end()
 
 
 if __name__ == "__main__":

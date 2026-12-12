@@ -49,13 +49,21 @@ def test_auto_slash_toggles():
     assert confirm.state["allow_all"] is False
 
 
+def _sse(*events):
+    """Fake streaming HTTP response made of server-sent events."""
+    import io, json
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+    return io.BytesIO(body.encode())
+
+
 def _tool_response(name, args_json):
-    return {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
-        {"id": "c1", "type": "function", "function": {"name": name, "arguments": args_json}}]}}]}
+    return _sse({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "type": "function",
+         "function": {"name": name, "arguments": args_json}}]}}]})
 
 
 def _text_response(text):
-    return {"choices": [{"message": {"role": "assistant", "content": text}}]}
+    return _sse({"choices": [{"delta": {"content": text}}]})
 
 
 def test_agent_turn_declined_tool_does_not_run():
@@ -66,7 +74,7 @@ def test_agent_turn_declined_tool_does_not_run():
             _text_response("ok, I won't"),
         ])
         history = [{"role": "user", "content": "make a file"}]
-        with mock.patch.object(chat, "_post", lambda url, payload: next(responses)):
+        with mock.patch.object(chat, "_open", lambda url, payload: next(responses)):
             reply = chat.agent_turn("http://h", "m", history, confirm=lambda n, a: False)
         assert reply == "ok, I won't"
         assert not os.path.exists(target)
@@ -82,7 +90,7 @@ def test_agent_turn_approved_tool_runs():
             _text_response("done"),
         ])
         history = [{"role": "user", "content": "make a file"}]
-        with mock.patch.object(chat, "_post", lambda url, payload: next(responses)):
+        with mock.patch.object(chat, "_open", lambda url, payload: next(responses)):
             chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True)
         with open(target) as fh:
             assert fh.read() == "hi"
