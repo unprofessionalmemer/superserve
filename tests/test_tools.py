@@ -174,3 +174,56 @@ def test_inline_calls_get_unique_ids():
     resp = {"choices": [{"message": {"role": "assistant", "content": content}}]}
     ids = [c[2] for c in _extract_tool_calls(resp)]
     assert len(ids) == 2 and ids[0] != ids[1]
+
+
+# ---- forgiving edits ----
+
+def test_edit_ignores_blank_line_and_trailing_space_differences(tmp_path):
+    f = tmp_path / "s.py"
+    f.write_text("def a():\n    return 1\n\n\ndef b():  \n    return 2\n")
+    ok, out = tools.run_tool("edit", {"path": str(f), "old_text": "def a():\n    return 1\n\n\n\ndef b():",
+                                      "new_text": "def a():\n    return 10\n\n\ndef b():"})
+    assert "matched ignoring whitespace" in out and "return 10" in f.read_text()
+    assert "    return 2" in f.read_text()
+
+
+def test_edit_reindents_when_only_indentation_differs(tmp_path):
+    f = tmp_path / "s.py"
+    f.write_text("class A:\n    def m(self):\n        return 1\n")
+    tools.run_tool("edit", {"path": str(f), "old_text": "def m(self):\n    return 1",
+                            "new_text": "def m(self):\n    return 2"})
+    assert f.read_text() == "class A:\n    def m(self):\n        return 2\n"
+
+
+def test_edit_undoes_double_escaped_newlines(tmp_path):
+    f = tmp_path / "t.py"
+    f.write_text("def word_count(t):\n    return len(t)\n")
+    tools.run_tool("edit", {"path": str(f), "old_text": "def word_count(t):\\n    return len(t)",
+                            "new_text": "def count_words(t):\\n    return len(t)"})
+    assert f.read_text() == "def count_words(t):\n    return len(t)\n"
+
+
+def test_edit_shows_the_result_and_the_closest_lines_on_a_miss(tmp_path):
+    f = tmp_path / "m.py"
+    f.write_text("def split_bill(total, people):\n    return round(total / people, 2)\n")
+    ok, out = tools.run_tool("edit", {"path": str(f), "old_text": "return round(total, 2)", "new_text": "x"})
+    assert "not found" in out and "2|     return round(total / people, 2)" in out
+    ok, out = tools.run_tool("edit", {"path": str(f), "old_text": "people, 2)", "new_text": "people, 3)"})
+    assert "now reads" in out and "2|     return round(total / people, 3)" in out
+
+
+def test_edit_still_refuses_ambiguous_loose_matches(tmp_path):
+    f = tmp_path / "d.py"
+    f.write_text("x = 1\n\ny = 2\nx = 1\n")
+    ok, out = tools.run_tool("edit", {"path": str(f), "old_text": "x = 1  ", "new_text": "x = 3"})
+    assert "several places" in out and f.read_text() == "x = 1\n\ny = 2\nx = 1\n"
+
+
+def test_made_up_tool_and_argument_names_are_understood(tmp_path):
+    f = tmp_path / "a.txt"
+    f.write_text("hello\n")
+    ok, out = tools.run_tool("replace", {"file": str(f), "old": "hello", "new": "bye"})
+    assert f.read_text() == "bye\n"
+    ok, out = tools.run_tool("run", {"cmd": "echo hi"})
+    assert out.strip() == "hi"
+    assert tools.canonical("read_file", {"file_path": "x"}) == ("read", {"path": "x"})

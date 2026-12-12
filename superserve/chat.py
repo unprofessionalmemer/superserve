@@ -78,10 +78,14 @@ def _c(*codes):
     return ("".join(codes), RESET)
 
 
-def _make_request(model, messages, tools_enabled, stream=True, allowed=None, extra=()):
+def _make_request(model, messages, tools_enabled, stream=True, allowed=None, extra=(),
+                  max_tokens=None):
     """Build the request payload sent to Ollama's OpenAI-compatible API.
-    `allowed` limits the tools offered (by name); `extra` adds definitions."""
+    `allowed` limits the tools offered (by name); `extra` adds definitions;
+    `max_tokens` caps the length of the reply."""
     payload = {"model": model, "messages": messages, "stream": stream}
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
     if stream:
         payload["stream_options"] = {"include_usage": True}  # token counts + timings
     if tools_enabled:
@@ -508,6 +512,11 @@ def _all_inline_tool_calls(text):
         if end is None:
             break
         candidate = rest[start : end + 1]
+        if not looks_like_tool_call(candidate) and '"""' in candidate:
+            # Python docstrings written into JSON without escaping: \"\"\"
+            repaired = candidate.replace('"""', '\\"\\"\\"')
+            if looks_like_tool_call(repaired):
+                candidate = repaired
         if looks_like_tool_call(candidate):
             try:
                 calls.append(parse_tool_call(candidate))
@@ -706,7 +715,8 @@ class _Renderer:
 
 
 def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None,
-               ask=None, allowed_tools=None, delegate=None):
+               ask=None, allowed_tools=None, delegate=None, guard=None, max_tokens=None,
+               seen_paths=()):
     """Run one full agent cycle: model -> (tool loop) -> final text.
 
     Streams the model's text to `out` (a _Renderer) as it is generated, and
@@ -728,7 +738,13 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
 
     `allowed_tools` (names) limits which tools the model gets and may use.
     `delegate`, when given, offers the accelgen tool: it is an object with
-    definition() and run(args, out, cancel) -> (ok, output)."""
+    definition() and run(args, out, cancel) -> (ok, output).
+
+    `guard(name, args)` may return an error text to refuse a call before it
+    runs (helpers use it to stop blind overwrites). `max_tokens` caps each
+    reply, so a model stuck repeating itself can't run on forever.
+    `seen_paths` are files whose contents the model has already been shown."""
+    seen = {_path_key(p) for p in seen_paths}
     extra = [delegate.definition()] if delegate is not None else []
     known = {d["function"]["name"] for d in tools.get_tool_definitions() + extra}
     if allowed_tools is not None:
@@ -743,7 +759,8 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
         if out:
             out.wait("thinking")
         response = _stream_chat(f"{host}/v1/chat/completions",
-                                _make_request(model, history, True, allowed=known, extra=extra),
+                                _make_request(model, history, True, allowed=known, extra=extra,
+                                              max_tokens=max_tokens),
                                 on_text, on_hold, on_progress, cancel)
         turn = merge_stats(turn, response.get("_stats") or {})
         if stats is not None:
@@ -759,7 +776,11 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
             return content
 
         # Execute all tool calls found in this response, in order.
+        read_now = set()  # files read in this same response
         for name, args, call_id in calls:
+            if name not in known:
+                name, args = tools.canonical(name, args)  # "run" -> bash, etc.
+            path = _path_key(args.get("path")) if isinstance(args, dict) else None
             if out:
                 out.tool_call(name, args)
             else:
@@ -787,6 +808,22 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                 ok, output = _ask_user(args, ask, out)
                 history.append({"role": "tool", "tool_call_id": call_id, "content": output})
                 continue
+            if name == "read" and path:
+                read_now.add(path)
+            refusal = guard(name, args) if guard else None
+            if not refusal and name in ("edit", "write") and path in read_now \
+                    and path not in seen:
+                # Sent together with a read of the same file, so written before
+                # the model saw what's in it: models then edit imagined text.
+                refusal = (f"Not applied: you sent this {name} in the same reply as the "
+                           f"read of {args.get('path')}, before seeing what the file "
+                           "contains. Look at the file contents above, then send the "
+                           f"{name} again based on them.")
+            if refusal:
+                if out:
+                    out.tool_result(name, False, refusal)
+                history.append({"role": "tool", "tool_call_id": call_id, "content": refusal})
+                continue
             if delegate is not None and name == delegate.name:
                 if out:
                     out.wait("helpers working")
@@ -810,7 +847,17 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                     say("  ✗ declined")
                 output = DECLINED_MESSAGE
             history.append({"role": "tool", "tool_call_id": call_id, "content": output})
+            if name in ("edit", "write") and path:
+                seen.add(path)  # it knows what it wrote
+        seen |= read_now
     return None  # hit the turn cap
+
+
+def _path_key(path):
+    if not path:
+        return None
+    import os
+    return os.path.abspath(os.path.expanduser(str(path)))
 
 
 def installed_models(host=DEFAULT_HOST):

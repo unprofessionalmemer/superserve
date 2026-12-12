@@ -249,8 +249,43 @@ def get_tool_definitions():
     return TOOL_DEFINITIONS
 
 
+# Names small models sometimes use for these tools, and for their arguments.
+TOOL_ALIASES = {
+    "run": "bash", "shell": "bash", "execute": "bash", "exec": "bash", "terminal": "bash",
+    "cmd": "bash", "run_command": "bash", "run_shell": "bash", "command": "bash",
+    "read_file": "read", "cat": "read", "open": "read", "open_file": "read", "view": "read",
+    "write_file": "write", "create_file": "write", "save_file": "write",
+    "edit_file": "edit", "replace": "edit", "str_replace": "edit",
+    "replace_in_file": "edit", "modify": "edit", "patch": "edit",
+    "list": "ls", "list_files": "ls", "list_dir": "ls", "dir": "ls",
+}
+ARG_ALIASES = {
+    "edit": {"old": "old_text", "old_str": "old_text", "old_string": "old_text",
+             "search": "old_text", "find": "old_text", "original": "old_text",
+             "new": "new_text", "new_str": "new_text", "new_string": "new_text",
+             "replace": "new_text", "replacement": "new_text",
+             "file": "path", "file_path": "path", "filename": "path"},
+    "write": {"text": "content", "contents": "content", "data": "content",
+              "file": "path", "file_path": "path", "filename": "path"},
+    "read": {"file": "path", "file_path": "path", "filename": "path"},
+    "ls": {"dir": "path", "directory": "path", "folder": "path"},
+    "bash": {"cmd": "command", "script": "command", "code": "command"},
+}
+
+
+def canonical(name, args):
+    """Map a tool name and argument names a model made up onto the real ones."""
+    name = TOOL_ALIASES.get(name, name)
+    if isinstance(args, dict):
+        aliases = ARG_ALIASES.get(name, {})
+        args = {(aliases[k] if k in aliases and aliases[k] not in args else k): v
+                for k, v in args.items()}
+    return name, args
+
+
 def run_tool(name, arguments):
     """Execute a tool by name with its arguments dict. Returns (ok, text_output)."""
+    name, arguments = canonical(name, arguments)
     try:
         if name == "bash":
             return True, _bash(arguments)
@@ -319,7 +354,9 @@ def _write(args):
         p.write_text(content, encoding="utf-8")
     except OSError as e:
         return f"Error writing {path}: {e}"
-    return f"Wrote {len(content)} chars to {path}"
+    lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
+    return (f"Wrote {lines} lines ({len(content)} chars) to {path}. write replaces the "
+            "whole file: to add to it later, use edit, or write the complete file again.")
 
 
 def _edit(args):
@@ -336,17 +373,112 @@ def _edit(args):
     except (OSError, UnicodeDecodeError) as e:
         return f"Error reading {path}: {e}"
     count = data.count(old)
-    if count == 0:
-        return (f"Error: old_text not found in {path}. Read the file and copy the "
-                "text exactly, including whitespace.")
-    if count > 1:
+    note = ""
+    if count == 1:
+        start = data.index(old)
+        end = start + len(old)
+    elif count > 1:
         return (f"Error: old_text appears {count} times in {path}. Include more "
                 "surrounding lines so it matches exactly once.")
+    else:
+        span = _loose_match(data, old)
+        if span is None and "\\n" in old and "\n" not in old:
+            # Escaped twice: a literal backslash-n where a newline was meant.
+            def unescape(t):
+                return t.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+            old, new = unescape(old), unescape(new)
+            if data.count(old) == 1:
+                span = (data.index(old), data.index(old) + len(old), "exact")
+            else:
+                span = _loose_match(data, old)
+        if span is None:
+            return (f"Error: old_text not found in {path}. Copy it exactly from the "
+                    "file; the closest lines are:\n" + _closest_lines(data, old))
+        if span == "many":
+            return (f"Error: old_text matches several places in {path} (ignoring "
+                    "whitespace). Include more surrounding lines.")
+        start, end, how = span
+        new = _reindent(new, old, data[start:end]) if how == "indent" else new
+        note = "" if how == "exact" else " (matched ignoring whitespace differences)"
+    updated = data[:start] + new + data[end:]
     try:
-        p.write_text(data.replace(old, new, 1), encoding="utf-8")
+        p.write_text(updated, encoding="utf-8")
     except OSError as e:
         return f"Error writing {path}: {e}"
-    return f"Edited {path}: replaced {len(old)} chars with {len(new)} chars"
+    first = data.count("\n", 0, start)
+    return (f"Edited {path}{note}. The changed part now reads:\n"
+            + _numbered(updated, first - 2, first + new.count("\n") + 3))
+
+
+def _numbered(text, first, last):
+    """Lines first..last (0-based, clamped) with 1-based line numbers."""
+    lines = text.split("\n")
+    first, last = max(first, 0), min(last, len(lines) - 1)
+    return "\n".join(f"{i + 1:4}| {lines[i]}" for i in range(first, last + 1))
+
+
+def _line_spans(text):
+    """[(start, end, line)] for each line of text, end excluding the newline."""
+    spans, pos = [], 0
+    for line in text.split("\n"):
+        spans.append((pos, pos + len(line), line))
+        pos += len(line) + 1
+    return spans
+
+
+def _loose_match(data, old):
+    """Find old in data ignoring blank lines and trailing spaces, then also
+    indentation. Returns (start, end, how), "many", or None."""
+    file_lines = [(a, b, l) for a, b, l in _line_spans(data) if l.strip()]
+    want = [l for l in old.split("\n") if l.strip()]
+    if not want:
+        return None
+    for how, norm in (("trailing", str.rstrip), ("indent", str.strip)):
+        target = [norm(l) for l in want]
+        keys = [norm(l) for _, _, l in file_lines]
+        hits = [i for i in range(len(keys) - len(target) + 1)
+                if keys[i:i + len(target)] == target]
+        if len(hits) == 1:
+            i = hits[0]
+            start = file_lines[i][0]
+            end = file_lines[i + len(target) - 1][1]
+            return start, end, how
+        if len(hits) > 1:
+            return "many"
+    return None
+
+
+def _reindent(new, old, matched):
+    """Shift new_text by the indentation difference between what the model
+    wrote and what the file has (for an indentation-insensitive match)."""
+    def indent(text):
+        for l in text.split("\n"):
+            if l.strip():
+                return len(l) - len(l.lstrip())
+        return 0
+    delta = indent(matched) - indent(old)
+    if delta == 0:
+        return new
+    out = []
+    for l in new.split("\n"):
+        if delta > 0:
+            out.append(" " * delta + l if l.strip() else l)
+        else:
+            cut = min(-delta, len(l) - len(l.lstrip()))
+            out.append(l[cut:])
+    return "\n".join(out)
+
+
+def _closest_lines(data, old):
+    """Numbered lines of the file most like the first line of old_text."""
+    import difflib
+    lines = data.split("\n")
+    probe = next((l.strip() for l in old.split("\n") if l.strip()), "")
+    scored = sorted(range(len(lines)),
+                    key=lambda i: difflib.SequenceMatcher(None, lines[i].strip(), probe).ratio(),
+                    reverse=True)
+    best = scored[0] if scored else 0
+    return _numbered(data, best - 2, best + max(old.count("\n"), 1) + 2)
 
 
 def _ls(args):

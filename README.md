@@ -297,13 +297,38 @@ So a hand-off costs up to about a minute of model swapping. It pays off for
 work that splits into parts and would take the 14B several minutes. It doesn't
 pay off for a quick question.
 
-**Helpers are less reliable than the main model.** In testing, 7B helpers
-asked to add docstrings to three small files got about half of the files
-right. A helper occasionally made a bad edit, such as leaving a duplicate
-function behind. Each result lists the files a helper changed and asks the
-main model to check them, and the approval dialog shows every edit before it
-happens. Read-only helpers (`scout`, `triage`, `reviewer`, `architect`) are
-the safest use. `superserve status` shows the profile, helper model and
+**Keeping 7B helpers on track.** A small model makes mistakes the 14B
+mostly doesn't: it edits code it imagined, says it's done when it isn't, stops
+halfway to ask, or writes the same thing until its context is full. Helpers
+guard against all of these:
+
+- the files a task names are included with it, so a helper starts from the
+  real code
+- a helper can't overwrite a file it hasn't read, and edits sent before
+  seeing a file are held back
+- edits forgive whitespace differences, undo double-escaped `\n`, show the
+  result, and on a miss show the closest real lines
+- after each helper, changed Python files are checked for syntax errors,
+  functions defined twice, misplaced docstrings, undefined names and broken
+  local imports, and the helper gets two chances to fix what's found
+- if its edits still aren't right, the helper writes out the whole file (small
+  files only), which is checked and then applied with your approval as usual
+- replies are capped at 2,048 tokens, and a helper stops after 3 minutes of
+  work (time spent waiting for your approval doesn't count)
+
+Measured with four different tasks (add docstrings, add a parameter, write
+and run tests, rename a function across files), each run 20 times with 7B
+helpers:
+
+| | tasks done right | time per round | stuck rounds |
+|---|---|---|---|
+| before | 14/60 (23%) | 19–95 s | 3 in 15 |
+| after  | 65/80 (81%) | 27 s | none |
+
+Results can still be wrong in ways the checks can't see, such as a
+docstring that was never added. So each result lists the files a helper
+changed and asks the main model to read them, and the approval dialog shows
+every edit before it happens. `superserve status` shows the profile, helper model and
 helper server, and `superserve down` stops both servers.
 
 ## Where Ollama lives

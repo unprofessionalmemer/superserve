@@ -401,6 +401,13 @@ def helper_line(kind, data):
         t.append(data["name"], style=ACCENT)
         t.append("  " + _summarize_args(data["name"], data.get("args") or {}), style="dim")
         return t
+    if kind == "check":
+        problems = data.get("problems") or []
+        t = Text(f"      {data['index']} ", style="dim")
+        t.append("check: ", style="yellow")
+        t.append(problems[0] + (f" (+{len(problems) - 1} more)" if len(problems) > 1 else ""),
+                 style="dim")
+        return t
     if kind == "done":
         if data.get("aborted"):
             icon, style, word = "⊘", "yellow", "stopped"

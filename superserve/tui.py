@@ -700,6 +700,14 @@ class SuperServeApp(App):
             yield Static(id="status-left")
             yield Static(id="status-right")
 
+    def _w(self, name):
+        """A widget of the main screen, found once. (query_one looks at the
+        screen in front, which may be a dialog when a timer fires.)"""
+        cache = self.__dict__.setdefault("_widgets", {})
+        if name not in cache:
+            cache[name] = self.screen_stack[0].query_one(f"#{name}", Static)
+        return cache[name]
+
     def on_mount(self):
         self.chat_log = self.query_one("#chat", VerticalScroll)
         self.chat_log.anchor()
@@ -756,7 +764,7 @@ class SuperServeApp(App):
                 left.append(f" · last reply {ui.fmt_seconds(s['seconds'])}", style="dim")
                 if s.get("tokens_per_second"):
                     left.append(f" · {s['tokens_per_second']:.1f} tok/s", style="dim")
-        self.query_one("#status-left", Static).update(left)
+        self._w("status-left").update(left)
 
         right = Text()
         used = self.last_stats.get("context_tokens")
@@ -769,7 +777,7 @@ class SuperServeApp(App):
             right.append("auto-approve ", style="yellow")
         hint = "Esc stop" if self.running else "^B panel  ^Q quit"
         right.append(hint, style="dim")
-        self.query_one("#status-right", Static).update(right)
+        self._w("status-right").update(right)
 
     # -- details: top bar and side panel ---------------------------------------
     def refresh_details(self):
@@ -782,14 +790,14 @@ class SuperServeApp(App):
             top.append(f"   ⚡ {self.session.profile}", style=f"bold {prof['color']}")
             top.append(f" helpers on {accel.helper_model()}", style="dim")
         top.append("   " + ui.short_path(self.session.cwd), style="dim")
-        self.query_one("#topbar", Static).update(top)
+        self._w("topbar").update(top)
 
-        self.query_one("#p-model", Static).update(self._panel_model())
-        self.query_one("#p-speed", Static).update(self._panel_speed())
-        self.query_one("#p-context", Static).update(self._panel_context())
-        self.query_one("#p-session", Static).update(self._panel_session())
-        self.query_one("#p-activity", Static).update(self._panel_activity())
-        self.query_one("#p-files", Static).update(self._panel_files())
+        self._w("p-model").update(self._panel_model())
+        self._w("p-speed").update(self._panel_speed())
+        self._w("p-context").update(self._panel_context())
+        self._w("p-session").update(self._panel_session())
+        self._w("p-activity").update(self._panel_activity())
+        self._w("p-files").update(self._panel_files())
 
     @staticmethod
     def _section(title, rows):
@@ -994,7 +1002,7 @@ class SuperServeApp(App):
             return
         width = self.input.size.width
         color, top, bottom = self.border.frame(width, self.running)
-        self.query_one("#edge", Static).update(top)
+        self._w("edge").update(top)
         self.input.styles.border_bottom = ("heavy", color)
         self.input.border_subtitle = bottom
 

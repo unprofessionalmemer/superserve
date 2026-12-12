@@ -17,6 +17,7 @@ task, several tasks in parallel, a goal split into parallel tasks, a chain of
 tasks, or a named multi-phase workflow.
 """
 
+import ast
 import json
 import os
 import re
@@ -516,9 +517,45 @@ class Result:
     seconds: float = 0.0
     tokens: int = 0
     steps: int = 0
-    changes: int = 0      # write/edit/bash calls
+    changes: int = 0      # successful write/edit/bash calls
+    errors: int = 0       # write/edit/bash calls that failed
     files: list = field(default_factory=list)  # paths it wrote or edited
+    problems: list = field(default_factory=list)  # left over after checking
     aborted: bool = False
+
+
+def files_in_task(task, cwd, budget):
+    """Current contents of the project files a task names, to put in front
+    of the helper so it starts from the real code (the 7B otherwise often
+    edits text it imagined). Stays within `budget` characters."""
+    found = []
+    for m in re.finditer(r"[\w./~-]+\.[A-Za-z0-9]{1,8}\b", task):
+        name = m.group(0).rstrip(".")
+        path = _norm(os.path.join(cwd, name))
+        if name in [f for f, _ in found] or not os.path.isfile(path):
+            continue
+        try:
+            if os.path.getsize(path) > budget:
+                continue
+            text = open(path, encoding="utf-8").read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if sum(len(t) for _, t in found) + len(text) > budget:
+            break
+        found.append((name, text))
+    return found
+
+
+def task_message(task, files):
+    if not files:
+        return f"Task: {task}"
+    parts = [f"Task: {task}", "", "Current contents of the files it names (line numbers "
+             "are for reference only, they're not part of the file):"]
+    for name, text in files:
+        numbered = "\n".join(f"{i + 1:4}| {l}" for i, l in enumerate(text.split("\n")))
+        parts.append(f"\n{name}:\n{numbered}")
+    parts.append("\nUse these exact contents for edit's old_text.")
+    return "\n".join(parts)
 
 
 def subagent_system(agent, cwd):
@@ -536,9 +573,38 @@ def subagent_system(agent, cwd):
         + agent.prompt)
 
 
+KEEP_GOING = ("Don't ask: you have what you need, and no one can answer you. Continue "
+              "until the whole task is done, using the tools, then report what they did.")
+
+
+def _asks_for_input(reply):
+    """A reply that stops to ask for something instead of finishing."""
+    tail = reply.strip()[-300:].lower()
+    return tail.endswith("?") or any(p in tail for p in (
+        "please provide", "could you provide", "can you provide", "let me know",
+        "please share", "please confirm", "would you like"))
+
+
+def _missing_created_files(task, cwd, existed):
+    """Files the task names that didn't exist at the start and still don't."""
+    if not re.search(r"\b(create|write|add|make|new)\b", task, re.I):
+        return []
+    missing = []
+    for m in re.finditer(r"[\w./~-]+\.[A-Za-z0-9]{1,8}\b", task):
+        name = m.group(0).rstrip(".")
+        path = _norm(os.path.join(cwd, name))
+        if path not in existed and not os.path.exists(path) and name not in missing:
+            missing.append(name)
+    return [f"{n} still doesn't exist; the task asks for it to be created" for n in missing]
+
+
 NUDGE = ("You haven't changed any file yet. If the task asks for a change, make it now "
          "by calling the tools (edit for part of a file, write for a new file), then "
          "report what they did. If the task needs no change, just repeat your answer.")
+
+
+HELPER_MAX_TOKENS = 2048     # per reply: stops a helper stuck repeating itself
+HELPER_TIME_LIMIT = 180      # seconds of work per helper (approval waits don't count)
 
 
 class _HelperOut:
@@ -547,6 +613,8 @@ class _HelperOut:
 
     def __init__(self, result, report):
         self.result, self.report = result, report
+        self.read_paths = set()
+        self.pending = None
 
     def text(self, frag): pass
     def wait(self, label="thinking"): pass
@@ -557,19 +625,181 @@ class _HelperOut:
 
     def tool_call(self, name, args):
         self.result.steps += 1
-        if name in ("write", "edit", "bash"):
-            self.result.changes += 1
-        if name in ("write", "edit") and args.get("path"):
-            path = str(args["path"])
-            if path not in self.result.files:
-                self.result.files.append(path)
+        self.pending = (name, str(args.get("path") or ""))
+        if name == "read" and args.get("path"):
+            self.read_paths.add(_norm(args["path"]))
         self.report("tool", index=self.result.index, agent=self.result.agent,
                     name=name, args=args)
 
-    def tool_result(self, name, ok, output): pass
+    def tool_result(self, name, ok, output):
+        pname, path = self.pending or (name, "")
+        self.pending = None
+        if name not in ("write", "edit", "bash"):
+            return
+        failed = not ok or str(output).startswith(("Error", "Refused", "Not applied"))
+        if failed:
+            self.result.errors += 1
+            return
+        self.result.changes += 1
+        if name in ("write", "edit") and path:
+            self.read_paths.add(_norm(path))  # it knows what it just wrote
+            if path not in self.result.files:
+                self.result.files.append(path)
 
     def stats(self, stats):
         self.result.tokens = stats.get("completion_tokens") or self.result.tokens
+
+
+def _norm(path):
+    return os.path.abspath(os.path.expanduser(str(path)))
+
+
+def _guard_for(out):
+    """Refuse a helper's write over an existing file it hasn't read: the 7B
+    sometimes 'rewrites' a file from imagination."""
+    def guard(name, args):
+        if name == "write" and args.get("path"):
+            p = _norm(args["path"])
+            if os.path.isfile(p) and p not in out.read_paths:
+                return (f"Refused: {args['path']} already exists and you haven't read it. "
+                        "Read it first, then use edit to change part of it.")
+        return None
+    return guard
+
+
+def _top_names(tree):
+    names = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                for n in ast.walk(t):
+                    if isinstance(n, ast.Name):
+                        names.add(n.id)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for a in node.names:
+                names.add((a.asname or a.name).split(".")[0])
+    return names
+
+
+_BUILTINS = set(dir(__import__("builtins"))) | {"__file__", "__name__", "__doc__"}
+
+
+def _undefined_names(tree, rel):
+    """Names a function uses that nothing defines (parameters, locals,
+    module names, builtins): usually a half-finished change."""
+    module_names = _top_names(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for a in node.names:
+                module_names.add((a.asname or a.name).split(".")[0])
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            module_names.update(node.names)
+    problems = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        defined = set()
+        for node in ast.walk(fn):
+            if isinstance(node, ast.arg):
+                defined.add(node.arg)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                defined.add(node.id)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(node.name)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                defined.add(node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    defined.add((a.asname or a.name).split(".")[0])
+        missing = {}
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                    and node.id not in defined and node.id not in module_names
+                    and node.id not in _BUILTINS):
+                missing.setdefault(node.id, node.lineno)
+        for name, line in missing.items():
+            problems.append(f"{rel} line {line}: {fn.name} uses {name}, which isn't "
+                            "defined (missing parameter or import?)")
+    return problems
+
+
+def check_python(paths, cwd):
+    """Problems a helper's change left in Python files, found without running
+    anything: syntax errors, a function defined twice, a docstring placed
+    above a def, and imports between local modules that no longer resolve."""
+    problems = []
+    changed = [p for p in (_norm(os.path.join(cwd, x)) for x in paths)
+               if p.endswith(".py") and os.path.isfile(p)]
+    if not changed:
+        return problems
+    trees = {}
+    for path in changed:
+        rel = os.path.relpath(path, cwd)
+        try:
+            src = open(path, encoding="utf-8").read()
+            tree = ast.parse(src)
+        except SyntaxError as e:
+            problems.append(f"{rel} line {e.lineno}: syntax error: {e.msg}")
+            continue
+        except (OSError, UnicodeDecodeError):
+            continue
+        trees[path] = tree
+        problems.extend(_undefined_names(tree, rel))
+        for body in [tree.body] + [n.body for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]:
+            seen = {}
+            for i, node in enumerate(body):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if node.name in seen:
+                        problems.append(f"{rel} line {node.lineno}: {node.name} is defined "
+                                        f"twice (also line {seen[node.name]}); remove one")
+                    seen[node.name] = node.lineno
+                    prev = body[i - 1] if i else None
+                    if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and isinstance(prev, ast.Expr)
+                            and isinstance(getattr(prev, "value", None), ast.Constant)
+                            and isinstance(prev.value.value, str)
+                            and not ast.get_docstring(node)):
+                        problems.append(
+                            f"{rel} line {prev.lineno}: the string above def {node.name} "
+                            "isn't a docstring; a docstring must be the first line inside "
+                            "the function, indented under the def")
+    # Imports between modules in the working folder.
+    local = {}
+    for name in os.listdir(cwd):
+        if name.endswith(".py"):
+            local[name[:-3]] = _norm(os.path.join(cwd, name))
+    changed_mods = {m for m, p in local.items() if p in changed}
+    for mod, path in local.items():
+        try:
+            tree = trees.get(path) or ast.parse(open(path, encoding="utf-8").read())
+        except (SyntaxError, OSError, UnicodeDecodeError):
+            continue
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.ImportFrom) and node.level == 0
+                    and node.module in local):
+                continue
+            if path not in changed and node.module not in changed_mods:
+                continue
+            try:
+                target = trees.get(local[node.module]) or ast.parse(
+                    open(local[node.module], encoding="utf-8").read())
+            except (SyntaxError, OSError, UnicodeDecodeError):
+                continue
+            defined = _top_names(target)
+            for a in node.names:
+                if a.name != "*" and a.name not in defined:
+                    problems.append(f"{mod}.py line {node.lineno}: imports {a.name} from "
+                                    f"{node.module}, which doesn't define it any more")
+    return problems
+
+
+def _code_block(text):
+    """The largest fenced code block in a reply, or None."""
+    blocks = re.findall(r"```[\w+-]*[ \t]*\n(.*?)```", text, re.S)
+    return max(blocks, key=len) if blocks else None
 
 
 class Run:
@@ -590,6 +820,9 @@ class Run:
         self.children = set()
         self.children_lock = threading.Lock()
         self.counter = 0
+        self.counter_lock = threading.Lock()
+        self.waited = {}
+        self.time_limit = HELPER_TIME_LIMIT
 
     # -- reporting -------------------------------------------------------------
     def report(self, kind, **data):
@@ -608,17 +841,21 @@ class Run:
         def confirm(name, args):
             if name not in tools.MUTATING_TOOLS or getattr(base, "state", {}).get("allow_all"):
                 return base(name, args)
-            with self.approval_lock:  # one question at a time
-                if self.cancel is not None and self.cancel.is_set():
-                    return False
-                self.report("approval", label=label)
-                if self.out is not None and hasattr(self.out, "flush"):
-                    self.out.flush()
-                self.chat.set_requester(label)
-                try:
-                    return base(name, args)
-                finally:
-                    self.chat.set_requester(None)
+            waited_from = time.monotonic()
+            try:
+                with self.approval_lock:  # one question at a time
+                    if self.cancel is not None and self.cancel.is_set():
+                        return False
+                    self.report("approval", label=label)
+                    if self.out is not None and hasattr(self.out, "flush"):
+                        self.out.flush()
+                    self.chat.set_requester(label)
+                    try:
+                        return base(name, args)
+                    finally:
+                        self.chat.set_requester(None)
+            finally:  # waiting for the user doesn't count against the time limit
+                self.waited[label] = self.waited.get(label, 0) + time.monotonic() - waited_from
         if hasattr(base, "state"):
             confirm.state = base.state
         return confirm
@@ -638,8 +875,9 @@ class Run:
 
     # -- one helper --------------------------------------------------------------
     def run_one(self, agent, task):
-        self.counter += 1
-        index = self.counter
+        with self.counter_lock:
+            self.counter += 1
+            index = self.counter
         result = Result(index=index, agent=agent.name, task=task)
         label = f"helper {index} ({agent.name})"
         self.report("start", index=index, agent=agent.name, task=task)
@@ -647,20 +885,93 @@ class Run:
         child = self.chat.Cancel()
         with self.children_lock:
             self.children.add(child)
+        preloaded = files_in_task(task, self.session.cwd, budget=self.prof["context"] * 3 // 2)
+        existed = {_norm(os.path.join(self.session.cwd, m.group(0).rstrip(".")))
+                   for m in re.finditer(r"[\w./~-]+\.[A-Za-z0-9]{1,8}\b", task)
+                   if os.path.exists(os.path.join(self.session.cwd, m.group(0).rstrip(".")))}
         history = [{"role": "system", "content": subagent_system(agent, self.session.cwd)},
-                   {"role": "user", "content": f"Task: {task}"}]
+                   {"role": "user", "content": task_message(task, preloaded)}]
+        timed_out = threading.Event()
+        finished = threading.Event()
+
+        def watchdog():
+            while not finished.wait(0.5):
+                busy = time.monotonic() - started - self.waited.get(label, 0)
+                if busy > self.time_limit:
+                    timed_out.set()
+                    child.trigger()
+                    return
+        threading.Thread(target=watchdog, daemon=True).start()
         try:
             if self.cancel is not None and self.cancel.is_set():
                 raise KeyboardInterrupt
-            turn = dict(confirm=self._confirm(label), out=_HelperOut(result, self.report),
-                        cancel=child, allowed_tools=agent.tool_names())
+            hout = _HelperOut(result, self.report)
+            hout.read_paths.update(_norm(os.path.join(self.session.cwd, n)) for n, _ in preloaded)
+            turn = dict(confirm=self._confirm(label), out=hout, cancel=child,
+                        allowed_tools=agent.tool_names(), guard=_guard_for(hout),
+                        max_tokens=HELPER_MAX_TOKENS, seen_paths=hout.read_paths)
             model = agent.model or self.model
+            can_change = bool({"write", "edit"} & set(agent.tool_names()))
             reply = self.chat.agent_turn(self.host, model, history, **turn)
-            if reply is not None and result.changes == 0 and \
-                    {"write", "edit"} & set(agent.tool_names()):
+            if reply is not None and result.changes == 0 and can_change:
                 # Small models sometimes describe the work instead of doing it.
                 history.append({"role": "user", "content": NUDGE})
                 reply = self.chat.agent_turn(self.host, model, history, **turn)
+            elif reply is not None and can_change and _asks_for_input(reply):
+                # ...or stop halfway to ask for something they already have.
+                history.append({"role": "user", "content": KEEP_GOING})
+                reply = self.chat.agent_turn(self.host, model, history, **turn)
+
+            def find_problems():
+                found = check_python(result.files, self.session.cwd)
+                if can_change:
+                    found += _missing_created_files(task, self.session.cwd, existed)
+                return found
+            problems = find_problems()
+            for _ in range(2):  # two chances to fix what the checks found
+                if not problems or reply is None:
+                    break
+                self.report("check", index=index, agent=agent.name, problems=problems)
+                history.append({"role": "user", "content": (
+                    "Checking your changes found problems:\n- " + "\n- ".join(problems)
+                    + "\nFix them now with your tools (read the file again first), then "
+                    "reply with a short summary.")})
+                reply = self.chat.agent_turn(self.host, model, history, **turn)
+                problems = find_problems()
+            # Still not right: fall back to asking for whole files (small ones only).
+            budget = self.prof["context"] * 3 // 2
+            targets = []
+            if can_change and reply is not None:
+                if problems:
+                    for pr in problems:
+                        fname = pr.split(" ", 1)[0]
+                        if fname not in targets:
+                            targets.append(fname)
+                elif result.changes == 0:
+                    targets = [n for n, _ in preloaded]
+                    targets += [m.split(" ", 1)[0]
+                                for m in _missing_created_files(task, self.session.cwd, existed)]
+            for fname in targets[:2]:
+                fpath = _norm(os.path.join(self.session.cwd, fname))
+                if os.path.isfile(fpath) and os.path.getsize(fpath) > budget:
+                    continue
+                if os.path.isfile(fpath):
+                    hout.read_paths.add(fpath)
+                    current = open(fpath, encoding="utf-8", errors="replace").read()
+                    reason = (f"Your changes to {fname} aren't right yet" +
+                              (": " + "; ".join(p for p in problems if p.startswith(fname))
+                               if problems else ".") +
+                              f"\nIts current contents:\n```\n{current}```")
+                else:
+                    reason = f"{fname} still needs to be created."
+                self.report("check", index=index, agent=agent.name,
+                            problems=[f"asking for the whole of {fname}"])
+                self.whole_file(model, history, fname, reason, turn["confirm"], child, hout)
+                problems = find_problems()
+            if targets and not problems:
+                reply = (reply or "") + "\n\n(Then wrote the complete file after its edits " \
+                    "didn't work out; the checks now pass.)"
+            result.problems = problems
             if reply is None:
                 last = next((m.get("content") for m in reversed(history)
                              if m.get("role") == "assistant" and m.get("content")), "")
@@ -670,18 +981,70 @@ class Run:
             else:
                 result.output = reply.strip() or "(no output)"
                 result.ok = True
+            if problems:
+                result.ok = False
+                result.output += ("\n\nProblems still in its changes:\n- "
+                                  + "\n- ".join(problems))
+            elif can_change and result.errors and not result.changes:
+                result.ok = False
+                result.output += f"\n\n(none of its {result.errors} edits worked)"
         except KeyboardInterrupt:
-            result.aborted = True
-            result.output = "(stopped)"
+            if timed_out.is_set() and not (self.cancel is not None and self.cancel.is_set()):
+                result.output = (f"(stopped: still going after {self.time_limit // 60} "
+                                 "minutes, probably stuck)")
+            else:
+                result.aborted = True
+                result.output = "(stopped)"
         except Exception as e:  # a failed helper is data, not a crash
             result.output = f"failed: {e}"
         finally:
+            finished.set()
             with self.children_lock:
                 self.children.discard(child)
         result.seconds = time.monotonic() - started
         self.report("done", index=index, agent=agent.name, ok=result.ok,
                     seconds=result.seconds, tokens=result.tokens, aborted=result.aborted)
         return result
+
+    def whole_file(self, model, history, name, reason, confirm, child, hout):
+        """Fallback when tool edits don't work out: ask for the complete file in a
+        code block (small models do this far better than exact edit calls),
+        check it, then write it like any other change, with approval."""
+        from . import tools
+        path = _norm(os.path.join(self.session.cwd, name))
+        prompt = (f"{reason}\nReply with only the complete contents {name} should have, "
+                  "in a single code block: the whole file, with every change the task "
+                  "needs and nothing else changed.")
+        history.append({"role": "user", "content": prompt})
+        resp = self.chat._stream_chat(
+            f"{self.host}/v1/chat/completions",
+            self.chat._make_request(model, history, False, max_tokens=HELPER_MAX_TOKENS),
+            cancel=child)
+        reply = resp["choices"][0]["message"].get("content") or ""
+        history.append({"role": "assistant", "content": reply})
+        content = _code_block(reply)
+        if not content or not content.strip():
+            return False
+        if not content.endswith("\n"):
+            content += "\n"
+        if name.endswith(".py"):
+            try:
+                ast.parse(content)
+            except SyntaxError:
+                return False
+        try:
+            if os.path.isfile(path) and open(path, encoding="utf-8").read() == content:
+                return False  # nothing to change: don't ask for an approval
+        except (OSError, UnicodeDecodeError):
+            pass
+        args = {"path": path, "content": content}
+        hout.tool_call("write", args)
+        if not confirm("write", args):
+            hout.tool_result("write", False, "Refused: declined")
+            return False
+        ok, output = tools.run_tool("write", args)
+        hout.tool_result("write", ok, output)
+        return ok and not output.startswith("Error")
 
     def run_parallel(self, jobs, concurrency=None):
         """jobs: [(Agent, task)] -> [Result] in the same order."""

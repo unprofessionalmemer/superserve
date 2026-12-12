@@ -486,3 +486,137 @@ def test_read_only_helpers_are_not_nudged(tmp_path):
                                          lambda u, p: calls.append(1) or _sse("found it")):
         accel.run_tool({"task": "where is main?", "agent": "scout"}, _session(tmp_path=tmp_path))
     assert len(calls) == 1
+
+
+# ---- reliability: checks, guards, nudges, fallback ----
+
+def test_check_python_finds_what_small_models_break(tmp_path):
+    (tmp_path / "text_utils.py").write_text("def count_words(t):\n    return len(t)\n")
+    (tmp_path / "report.py").write_text("from text_utils import word_count\n")
+    (tmp_path / "shapes.py").write_text(
+        'import math\n"""Area."""\ndef area(r):\n    return math.pi * r\n\n\ndef area(r):\n    return 1\n')
+    (tmp_path / "money.py").write_text("def add_tax(a, rate):\n    return round(a * rate, ndigits)\n")
+    (tmp_path / "bad.py").write_text("def x(:\n")
+    found = accel.check_python(["text_utils.py", "shapes.py", "money.py", "bad.py"], str(tmp_path))
+    text = "\n".join(found)
+    assert "report.py line 1: imports word_count from text_utils" in text
+    assert "area is defined twice" in text
+    assert "isn't a docstring" in text
+    assert "add_tax uses ndigits, which isn't defined" in text
+    assert "bad.py line 1: syntax error" in text
+    (tmp_path / "ok.py").write_text(
+        "import os\nX = 1\ndef f(a, *b, **c):\n    '''Doc.'''\n    y = [i for i in b]\n"
+        "    try:\n        pass\n    except OSError as e:\n        print(e, os.sep, X, y, c)\n"
+        "    return lambda z: z + a\n")
+    assert accel.check_python(["ok.py"], str(tmp_path)) == []
+
+
+def test_named_files_come_with_the_task(tmp_path):
+    (tmp_path / "money.py").write_text("def f():\n    return 2\n")
+    payloads = []
+    with no_servers(), mock.patch.object(chat, "_open",
+                                         lambda u, p: payloads.append(p) or _sse("ok")):
+        accel.run_tool({"task": "change money.py", "agent": "scout"}, _session(tmp_path=tmp_path))
+    first = payloads[0]["messages"][1]["content"]
+    assert first.startswith("Task: change money.py") and "   2|     return 2" in first
+
+
+def test_no_blind_overwrites(tmp_path):
+    (tmp_path / "keep.py").write_text("important = True\n")
+    replies = [_tool_sse("write", {"path": str(tmp_path / "keep.py"), "content": "x = 1\n"}),
+               _sse("done")]
+    with no_servers(), mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)
+                                         if replies else _sse("done")):
+        accel.run_tool({"task": "tidy up"}, _session(tmp_path=tmp_path))
+    assert (tmp_path / "keep.py").read_text() == "important = True\n"
+
+
+def test_edits_sent_with_the_first_read_are_held_back(tmp_path):
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\n")
+    replies = [io.BytesIO(("data: " + json.dumps({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "r", "function": {"name": "read", "arguments": json.dumps({"path": str(f)})}},
+        {"index": 1, "id": "e", "function": {"name": "edit", "arguments": json.dumps(
+            {"path": str(f), "old_text": "x = 1", "new_text": "x = 2"})}}]}}]})
+        + "\n\ndata: [DONE]\n\n").encode()), _sse("ok")]
+    history = [{"role": "user", "content": "go"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        chat.agent_turn("http://h", "m", history)
+    assert f.read_text() == "x = 1\n"
+    assert "Not applied" in history[-2]["content"]
+    # ...but not when the model has already seen the file
+    history = [{"role": "user", "content": "go"}]
+    calls = [_tool_sse("edit", {"path": str(f), "old_text": "x = 1", "new_text": "x = 2"}), _sse("ok")]
+    with mock.patch.object(chat, "_open", lambda u, p: calls.pop(0)):
+        chat.agent_turn("http://h", "m", history, seen_paths=[str(f)])
+    assert f.read_text() == "x = 2\n"
+
+
+def test_whole_file_fallback_fixes_a_helper_stuck_on_edits(tmp_path):
+    f = tmp_path / "money.py"
+    f.write_text("def add_tax(amount, rate):\n    return round(amount * (1 + rate), 2)\n")
+    fixed = "def add_tax(amount, rate, ndigits=2):\n    return round(amount * (1 + rate), ndigits)\n"
+    replies = [
+        _tool_sse("edit", {"path": str(f), "old_text": "rate), 2)", "new_text": "rate), ndigits)"}),
+        _sse("Done."),                                   # leaves ndigits undefined
+        _sse("I'll fix the signature now."),             # check round 1: no tool call
+        _sse("Sure, updating it."),                      # check round 2: no tool call
+        _sse("```python\n" + fixed + "```"),             # whole-file fallback
+    ]
+    with no_servers(), mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        ok, out = accel.run_tool({"task": "add an ndigits parameter in money.py"},
+                                 _session(tmp_path=tmp_path))
+    assert f.read_text() == fixed
+    assert ok and "wrote the complete file" in out
+
+
+def test_helper_that_stops_to_ask_is_told_to_finish(tmp_path):
+    f = tmp_path / "a.py"
+    f.write_text("x = 1\ny = 1\n")
+    seen = []
+    replies = [_tool_sse("edit", {"path": str(f), "old_text": "x = 1", "new_text": "x = 2"}),
+               _sse("Done x. Could you provide the contents for y?"),
+               _tool_sse("edit", {"path": str(f), "old_text": "y = 1", "new_text": "y = 2"}),
+               _sse("Done both.")]
+
+    def fake_open(url, payload):
+        seen.append(payload["messages"][-1]["content"])
+        return replies.pop(0)
+    with no_servers(), mock.patch.object(chat, "_open", fake_open):
+        ok, out = accel.run_tool({"task": "set x and y to 2 in a.py"}, _session(tmp_path=tmp_path))
+    assert any("Don't ask" in str(m) for m in seen)
+    assert f.read_text() == "x = 2\ny = 2\n" and "Done both." in out
+
+
+def test_missing_created_file_is_a_problem(tmp_path):
+    replies = [_sse("Created the tests."), _sse("Created them, really."),
+               _sse("ok"), _sse("ok"), _sse("no code here")]
+    with no_servers(), mock.patch.object(chat, "_open",
+                                         lambda u, p: replies.pop(0) if replies else _sse("ok")):
+        ok, out = accel.run_tool({"task": "Create test_new.py with tests"},
+                                 _session(tmp_path=tmp_path))
+    assert not ok and "test_new.py still doesn't exist" in out
+
+
+def test_stuck_helper_is_stopped_after_the_time_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(accel, "HELPER_TIME_LIMIT", 1)
+
+    def slow(url, payload):
+        time.sleep(3)
+        return _sse("late")
+    with no_servers(), mock.patch.object(chat, "_open", slow):
+        ok, out = accel.run_tool({"task": "loop forever", "agent": "scout"},
+                                 _session(tmp_path=tmp_path))
+    assert not ok and "probably stuck" in out
+
+
+def test_docstring_json_is_repaired():
+    text = ('{"name": "edit", "arguments": {"path": "s.py", "old_text": "def a():", '
+            '"new_text": "def a():\\n    """Doc."""\\n"}}')
+    calls = chat._all_inline_tool_calls(text)
+    assert calls and json.loads(calls[0][1])["new_text"] == 'def a():\n    """Doc."""\n'
+
+
+def test_helper_replies_are_capped():
+    assert chat._make_request("m", [], True, max_tokens=99)["max_tokens"] == 99
+    assert "max_tokens" not in chat._make_request("m", [], True)
