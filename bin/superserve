@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Executable shim for SuperServe so it runs without a pip install.
-Works from any working directory, including via a symlink on PATH."""
+Works from any working directory, including via a symlink on PATH.
+
+If the project has its own virtual environment (.venv, made by install.sh),
+the shim re-runs itself with that Python so the UI packages are available."""
 import os
 import sys
 
@@ -8,7 +11,17 @@ import sys
 # ~/.local/bin/superserve (__file__ would otherwise point at the link target's
 # directory, not the real project root).
 here = os.path.dirname(os.path.realpath(__file__))
-sys.path.insert(0, os.path.join(here, ".."))
+root = os.path.normpath(os.path.join(here, ".."))
+
+venv = os.path.join(root, ".venv")
+venv_python = os.path.join(venv, "bin", "python")
+if (os.path.isfile(venv_python)
+        and os.path.realpath(sys.prefix) != os.path.realpath(venv)
+        and not os.environ.get("SUPERSERVE_NO_VENV")):
+    os.environ["SUPERSERVE_NO_VENV"] = "1"  # never loop
+    os.execv(venv_python, [venv_python, os.path.realpath(__file__)] + sys.argv[1:])
+
+sys.path.insert(0, root)
 
 from superserve.cli import main  # noqa: E402
 

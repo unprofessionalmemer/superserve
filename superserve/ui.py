@@ -1,0 +1,576 @@
+"""Terminal UI for SuperServe: rendered markdown, prompts, panels and tables.
+
+Built on rich (output) and prompt_toolkit (input). The chat agent talks to a
+renderer through a small interface (text / line / wait / tool_call /
+tool_result / declined / end); RichRenderer here is the terminal version and
+chat._Renderer the plain one used when output is piped.
+"""
+
+import contextlib
+import difflib
+import os
+import signal
+import threading
+import time
+from pathlib import Path
+
+from rich.console import Console, Group
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.syntax import Syntax
+from rich.table import Table
+from rich.text import Text
+
+console = Console(highlight=False)
+
+ACCENT = "cyan"
+
+
+def short_path(path):
+    """Show a path with the home directory as ~."""
+    path = str(path)
+    home = str(Path.home())
+    if path == home or path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Ctrl+C that never lands mid-print
+# ---------------------------------------------------------------------------
+
+_drawing = {"depth": 0, "deferred": False}
+
+
+def _on_sigint(signum, frame):
+    if _drawing["depth"]:
+        _drawing["deferred"] = True  # raise once the screen update is done
+        return
+    raise KeyboardInterrupt
+
+
+@contextlib.contextmanager
+def _drawing_guard():
+    """Hold off Ctrl+C while the screen is being updated, so stopping a reply
+    never leaves a half-drawn line behind. The interrupt fires right after."""
+    _drawing["depth"] += 1
+    try:
+        yield
+    finally:
+        _drawing["depth"] -= 1
+        if not _drawing["depth"] and _drawing["deferred"]:
+            _drawing["deferred"] = False
+            raise KeyboardInterrupt
+
+
+_saved_tty = {"attrs": None}
+
+
+@contextlib.contextmanager
+def _no_echo():
+    """Stop the terminal echoing keys (including ^C) while the agent answers.
+
+    The live region pads lines to the full width, so an echoed "^C" wraps onto
+    a new line the renderer doesn't know about and the region can't be erased
+    cleanly. Keys typed meanwhile are kept for the next prompt."""
+    import sys
+    try:
+        import termios
+        fd = sys.stdin.fileno()
+        if not os.isatty(fd):
+            raise OSError
+        saved = termios.tcgetattr(fd)
+    except (ImportError, OSError, ValueError, AttributeError):
+        yield
+        return
+    quiet = list(saved)
+    quiet[3] &= ~(termios.ECHO | getattr(termios, "ECHOCTL", 0))
+    termios.tcsetattr(fd, termios.TCSANOW, quiet)
+    _saved_tty["attrs"] = (fd, saved, quiet)
+    try:
+        yield
+    finally:
+        _saved_tty["attrs"] = None
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+
+
+@contextlib.contextmanager
+def _echo_restored():
+    """Turn echo back on briefly (to ask the user something)."""
+    state = _saved_tty["attrs"]
+    if state is None:
+        yield
+        return
+    import termios
+    fd, saved, quiet = state
+    termios.tcsetattr(fd, termios.TCSANOW, saved)
+    try:
+        yield
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, quiet)
+
+
+@contextlib.contextmanager
+def safe_interrupts():
+    """While the agent answers: defer Ctrl+C until any screen update is done,
+    and don't echo keys (main thread only)."""
+    try:
+        previous = signal.signal(signal.SIGINT, _on_sigint)
+    except ValueError:  # not the main thread
+        yield
+        return
+    try:
+        with _no_echo():
+            yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        _drawing.update(depth=0, deferred=False)
+
+
+# ---------------------------------------------------------------------------
+# Streaming markdown renderer
+# ---------------------------------------------------------------------------
+
+def split_markdown(text):
+    """Split streamed markdown into (finished, pending).
+
+    `finished` ends at the last blank line that is outside a code fence, so it
+    can be rendered for good; `pending` is still being written."""
+    in_fence = False
+    cut = 0
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        pos += len(line)
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+        elif not stripped and not in_fence and line.endswith("\n"):
+            cut = pos
+    return text[:cut], text[cut:]
+
+
+class _Trimmed:
+    """Render something without blank lines at its top or bottom, so the
+    spacing between streamed blocks is always exactly one blank line (rich
+    starts some blocks, like loose list items, with a blank line of its own)."""
+
+    def __init__(self, renderable):
+        self.renderable = renderable
+
+    def __rich_console__(self, con, options):
+        from rich.segment import Segment
+        lines = con.render_lines(self.renderable, options, pad=False)
+        blank = lambda line: not "".join(seg.text for seg in line).strip()
+        while lines and blank(lines[0]):
+            lines.pop(0)
+        while lines and blank(lines[-1]):
+            lines.pop()
+        for line in lines:
+            yield from line
+            yield Segment.line()
+
+
+def _markdown(text):
+    return _Trimmed(Padding(Markdown(text, code_theme="monokai"), (0, 0, 0, 2)))
+
+
+def _summarize_args(name, args):
+    """One-line summary of a tool call's arguments for the activity line."""
+    if name == "bash":
+        return " ".join(str(args.get("command", "")).split())
+    if name in ("read", "ls"):
+        return short_path(args.get("path", "."))
+    if name == "write":
+        n = str(args.get("content", "")).count("\n") + 1
+        return f"{short_path(args.get('path', ''))}  ({n} line{'' if n == 1 else 's'})"
+    if name == "edit":
+        return short_path(args.get("path", ""))
+    return ", ".join(f"{k}={v!r}" for k, v in args.items())
+
+
+class RichRenderer:
+    """Renders the agent's streamed reply as markdown while it arrives.
+
+    Finished blocks (up to a blank line outside a code block) are printed for
+    good; the block still being written is shown in a live region below them,
+    along with a "⋯ thinking 5s" status while nothing is arriving."""
+
+    DELAY = 1.0  # seconds of silence before the status appears
+
+    def __init__(self, con=None):
+        self.console = con or console
+        self.pending = ""
+        self.wrote_text = False
+        self._printed_block = False  # a markdown block is on screen above
+        self._label = None
+        self._since = 0.0
+        self._live = None
+        self._lock = threading.RLock()
+
+    # -- live region ---------------------------------------------------------
+    def _render(self):
+        parts = []
+        if self.pending.strip():
+            if self._printed_block:
+                parts.append(Text(""))  # same gap as between printed blocks
+            max_lines = max(self.console.height - 4, 5)
+            lines = self.pending.splitlines()
+            if len(lines) > max_lines:
+                # Too tall to redraw in place: show the most recent lines plainly.
+                parts.append(Padding(Text("\n".join(lines[-max_lines:])), (0, 0, 0, 2)))
+            else:
+                parts.append(_markdown(self.pending))
+        if self._label is not None:
+            elapsed = time.monotonic() - self._since
+            if elapsed >= self.DELAY:
+                parts.append(Text(f"  ⋯ {self._label} {int(elapsed)}s", style="dim"))
+        return Group(*parts)
+
+    def _ensure_live(self):
+        if self._live is None:
+            self._live = Live(get_renderable=self._render, console=self.console,
+                              refresh_per_second=8, transient=True,
+                              redirect_stdout=False, redirect_stderr=False)
+            self._live.start()
+
+    def _stop_live(self):
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+
+    def _print_block(self, text):
+        if not text.strip():
+            return
+        if self._printed_block:
+            self.console.print()  # blank line between paragraphs
+        self.console.print(_markdown(text))
+        self._printed_block = True
+
+    def _commit(self):
+        """Print finished markdown above the live region."""
+        done, self.pending = split_markdown(self.pending)
+        self._print_block(done)
+
+    # -- renderer interface --------------------------------------------------
+    def wait(self, label="thinking"):
+        with _drawing_guard(), self._lock:
+            if self._label != label:
+                self._since = time.monotonic()
+            self._label = label
+            self._ensure_live()
+
+    def text(self, frag):
+        if not frag:
+            return
+        with _drawing_guard(), self._lock:
+            self._label = None
+            self.pending += frag
+            self.wrote_text = True
+            self._ensure_live()
+            self._commit()
+
+    def flush(self):
+        """Print everything pending and close the live region (e.g. before
+        asking the user something)."""
+        with _drawing_guard(), self._lock:
+            self._label = None
+            done, self.pending = self.pending, ""
+            # Clear the live region first, then print: printing into a live
+            # region that is about to be erased can leave a stray line behind.
+            self._stop_live()
+            self._print_block(done)
+
+    def line(self, text, style=None):
+        with _drawing_guard():
+            self.flush()
+            self.console.print(text, style=style)
+            self._printed_block = False
+
+    def tool_call(self, name, args):
+        with _drawing_guard():
+            self.flush()
+            self._printed_block = False
+            t = Text("  ⏺ ", style=ACCENT)
+            t.append(name, style=f"bold {ACCENT}")
+            t.append("  " + _summarize_args(name, args), style="default")
+            self.console.print(t, overflow="ellipsis", no_wrap=True)
+
+    def tool_result(self, name, ok, output):
+        output = (output or "").rstrip()
+        lines = output.splitlines()
+        if name == "read" and ok and lines:
+            summary = f"read {max(len(lines) - 1, 0)} lines"
+        elif not lines:
+            summary = "(no output)"
+        else:
+            summary = lines[0]
+            if len(lines) > 1:
+                summary += f"  … +{len(lines) - 1} lines"
+        style = "red" if not ok or summary.startswith("Error") else "dim"
+        self.console.print(Text("    ⎿ " + summary, style=style),
+                           overflow="ellipsis", no_wrap=True)
+
+    def declined(self):
+        self.console.print(Text("    ⎿ declined", style="yellow"))
+
+    def end(self):
+        self.flush()
+
+
+# ---------------------------------------------------------------------------
+# Asking before a tool runs
+# ---------------------------------------------------------------------------
+
+def _lexer_for(path):
+    try:
+        return Syntax.guess_lexer(str(path), code="")
+    except Exception:
+        return "text"
+
+
+def show_tool_request(name, args, con=None):
+    """Show what the agent wants to run or change, in a panel."""
+    con = con or console
+    if name == "bash":
+        body = Syntax(str(args.get("command", "")), "bash", theme="monokai",
+                      word_wrap=True, background_color="default")
+        title = "run a command"
+    elif name == "write":
+        path = args.get("path", "")
+        content = str(args.get("content", ""))
+        lines = content.splitlines()
+        shown = "\n".join(lines[:40])
+        more = f"\n… {len(lines) - 40} more lines" if len(lines) > 40 else ""
+        body = Group(
+            Text(f"{short_path(path)}  ({len(lines)} line{'' if len(lines) == 1 else 's'})",
+                 style="bold"),
+            Syntax(shown, _lexer_for(path), theme="monokai", line_numbers=True,
+                   word_wrap=True, background_color="default"),
+            Text(more, style="dim"),
+        )
+        exists = Path(os.path.expanduser(str(path))).exists()
+        title = "overwrite a file" if exists else "create a file"
+    elif name == "edit":
+        path = args.get("path", "")
+        diff = "\n".join(difflib.unified_diff(
+            str(args.get("old_text", "")).splitlines(),
+            str(args.get("new_text", "")).splitlines(),
+            lineterm="", n=2))
+        diff = "\n".join(l for l in diff.splitlines() if not l.startswith(("---", "+++", "@@")))
+        body = Group(Text(short_path(path), style="bold"),
+                     Syntax(diff or "(no change)", "diff", theme="monokai",
+                            word_wrap=True, background_color="default"))
+        title = "edit a file"
+    else:
+        body = Text(f"{name} {args}")
+        title = name
+    con.print(Panel(body, title=f"[bold]SuperServe wants to {title}[/]",
+                    title_align="left", border_style="yellow", padding=(0, 1)))
+
+
+def ask_permission(con=None):
+    """Ask y / n / a. Returns the raw answer (lower-cased)."""
+    con = con or console
+    with _echo_restored():
+        return con.input("  [bold]Allow?[/] [green]y[/]es / [red]n[/]o / "
+                         "[cyan]a[/]lways this session [dim](Enter = no)[/] › ")
+
+
+# ---------------------------------------------------------------------------
+# Chat input
+# ---------------------------------------------------------------------------
+
+SLASH_COMMANDS = {
+    "/help": "show commands and keys",
+    "/model": "show or switch the model: /model [name]",
+    "/auto": "toggle asking before commands and file changes",
+    "/clear": "start a fresh conversation",
+    "/sessions": "list saved conversations",
+    "/resume": "continue a saved conversation: /resume <id>",
+    "/exit": "leave (or Ctrl+D)",
+}
+
+
+def make_prompt(history_file, toolbar):
+    """A prompt_toolkit session with history, slash-command completion and
+    Alt+Enter for a new line. `toolbar` is a callable returning the bottom
+    toolbar text."""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
+    from prompt_toolkit.completion import Completer, Completion
+    from prompt_toolkit.history import FileHistory
+    from prompt_toolkit.key_binding import KeyBindings
+
+    class SlashCompleter(Completer):
+        def get_completions(self, document, complete_event):
+            text = document.text_before_cursor
+            if not text.startswith("/") or " " in text:
+                return
+            for cmd, desc in SLASH_COMMANDS.items():
+                if cmd.startswith(text):
+                    yield Completion(cmd, start_position=-len(text), display_meta=desc)
+
+    kb = KeyBindings()
+
+    @kb.add("escape", "enter")
+    def _newline(event):
+        event.current_buffer.insert_text("\n")
+
+    Path(history_file).parent.mkdir(parents=True, exist_ok=True)
+    return PromptSession(
+        history=FileHistory(str(history_file)),
+        auto_suggest=AutoSuggestFromHistory(),
+        completer=SlashCompleter(),
+        complete_while_typing=True,
+        key_bindings=kb,
+        bottom_toolbar=toolbar,
+        prompt_continuation=lambda width, line_number, soft_wrap: "  ",
+    )
+
+
+PROMPT_MESSAGE = [("ansicyan bold", "› ")]
+
+
+def welcome(model, cwd, auto_approve, resumed=None):
+    title = Text.assemble(("✦ SuperServe", f"bold {ACCENT}"), ("  local coding agent", "dim"))
+    info = Text.assemble(
+        ("model  ", "dim"), (model, "bold"), "\n",
+        ("folder ", "dim"), short_path(cwd),
+    )
+    if resumed:
+        info.append("\n")
+        info.append("resumed ", style="dim")
+        info.append(f"{resumed['title']}  ({resumed['id']})")
+    tips = Text("Enter to send · Alt+Enter new line · ↑ history · /help · Ctrl+D to quit",
+                style="dim")
+    body = [title, info, tips]
+    if auto_approve:
+        body.append(Text("auto-approve is on: commands and file changes run without asking",
+                         style="yellow"))
+    console.print(Panel(Group(*body), border_style=ACCENT, padding=(0, 1), expand=False))
+
+
+def print_help():
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style=f"bold {ACCENT}")
+    table.add_column()
+    for cmd, desc in SLASH_COMMANDS.items():
+        table.add_row(cmd, Text(desc))  # Text: show [name] literally, not as markup
+    table.add_row("", "")
+    for key, desc in (("Enter", "send"), ("Alt+Enter", "new line"),
+                      ("↑ / ↓", "previous / next message"),
+                      ("Ctrl+C", "stop the current reply, or clear the line"),
+                      ("Ctrl+D", "quit")):
+        table.add_row(Text(key, style="bold"), desc)
+    console.print(Padding(table, (0, 0, 0, 2)))
+
+
+def sessions_table(sessions, current_cwd=None, width=None):
+    """Saved sessions as a table. Widths are worked out here because rich
+    otherwise squeezes short columns (like the turn count) to nothing on a
+    narrow terminal: id, date and count always show in full, and the folder
+    and first message share what is left, cut short with … if needed."""
+    width = width or console.width
+    rows = []
+    for s in sessions:
+        updated = time.strftime("%b %d %H:%M", time.localtime(s.get("updated", 0)))
+        folder = "." if current_cwd and s.get("cwd") == str(current_cwd) else short_path(s.get("cwd", ""))
+        rows.append((s["id"], updated, str(s.get("turns", 0)), folder, s.get("title", "")))
+    id_w = max([len("id")] + [len(r[0]) for r in rows])
+    fixed = id_w + 12 + 5 + 2 * 4  # three fixed columns plus the gaps between all five
+    rest = max(width - fixed, 20)
+    folder_w = min(max([len("folder")] + [len(r[3]) for r in rows]), max(rest // 3, 6))
+    title_w = max(rest - folder_w, 10)
+
+    table = Table(box=None, padding=(0, 1), pad_edge=False, header_style="dim")
+    table.add_column("id", style=ACCENT, no_wrap=True, width=id_w)
+    table.add_column("updated", no_wrap=True, width=12)
+    table.add_column("turns", justify="right", no_wrap=True, width=5)
+    table.add_column("folder", style="dim", no_wrap=True, overflow="ellipsis", width=folder_w)
+    table.add_column("first message", no_wrap=True, overflow="ellipsis", width=title_w)
+    for r in rows:
+        table.add_row(*(Text(cell) for cell in r))  # titles are user text, not markup
+    return table
+
+
+# ---------------------------------------------------------------------------
+# Top-level help
+# ---------------------------------------------------------------------------
+
+HELP_SECTIONS = [
+    ("Chat", [
+        ("superserve", "chat with the agent in this folder"),
+        ("chat -c", "continue the last chat in this folder"),
+        ("chat -r <id>", "resume a saved chat (see `sessions`)"),
+        ('ask "<question>"', "one question, answer printed; pipe input in with |"),
+    ]),
+    ("Server", [
+        ("up / down", "start / stop the model server and the pi proxy"),
+        ("status", "what is running and installed"),
+        ("doctor", "check the whole setup and suggest fixes"),
+    ]),
+    ("Models", [
+        ("models", "list downloaded models"),
+        ("models pull <name>", "download a model"),
+        ("models use <name>", "make a model the default"),
+    ]),
+    ("Sessions & settings", [
+        ("sessions", "list saved chats"),
+        ("config", "show settings;  config set <key> <value>"),
+    ]),
+    ("Setup & pi", [
+        ("setup", "install Ollama, download the model, set up pi"),
+        ("pi install", "point the pi coding agent at SuperServe"),
+        ("proxy start / stop", "the tool-call proxy pi talks to"),
+    ]),
+]
+
+
+def print_main_help(version):
+    console.print(Text.assemble(("✦ SuperServe", f"bold {ACCENT}"), f" {version}",
+                                ("  local, zero-cost AI coding agent", "dim")))
+    console.print()
+    console.print(Text.assemble(("Usage: ", "bold"), "superserve ", ("[command] [options]", "dim")))
+    for title, rows in HELP_SECTIONS:
+        console.print()
+        console.print(Text(title, style="bold"))
+        table = Table.grid(padding=(0, 3))
+        table.add_column(style=ACCENT, min_width=22)
+        table.add_column()
+        for cmd, desc in rows:
+            table.add_row(Text(cmd), Text(desc))
+        console.print(Padding(table, (0, 0, 0, 2)))
+    console.print()
+    console.print(Text("Options for chat and ask", style="bold"))
+    table = Table.grid(padding=(0, 3))
+    table.add_column(style=ACCENT, min_width=22)
+    table.add_column()
+    table.add_row("-m, --model <name>", "use this model instead of the default")
+    table.add_row("-y, --yes", "run commands and file changes without asking")
+    console.print(Padding(table, (0, 0, 0, 2)))
+    console.print()
+    console.print(Text("Run `superserve <command> -h` for a command's options.", style="dim"))
+
+
+# ---------------------------------------------------------------------------
+# Status output
+# ---------------------------------------------------------------------------
+
+def check_row(table, ok, label, detail, fix=None):
+    """Add a ✓ / ✗ / · row to a status table. ok may be True, False or None."""
+    mark = {True: Text("✓", style="green"), False: Text("✗", style="red"),
+            None: Text("·", style="dim")}[ok]
+    detail_text = Text(detail)
+    if fix and ok is False:
+        detail_text.append(f"  → {fix}", style="yellow")
+    table.add_row(mark, Text(label, style="bold"), detail_text)
+
+
+def status_table():
+    table = Table.grid(padding=(0, 2))
+    table.add_column(width=1)
+    table.add_column(min_width=14)
+    table.add_column()
+    return table

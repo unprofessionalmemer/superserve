@@ -1,8 +1,8 @@
 """SuperServe - a local, zero-cost AI coding assistant.
 
-SuperServe manages a local model backend (Ollama hosting DeepSeek Coder)
-and integrates it with the pi coding agent so AI-assisted coding runs
-entirely on your machine with zero API cost.
+SuperServe runs a local coding model through Ollama, with its own terminal
+coding agent and an integration for the pi coding agent, so AI-assisted
+coding runs entirely on your machine with zero API cost.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

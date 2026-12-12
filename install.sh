@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# SuperServe installer: ensures Ollama + the DeepSeek Coder model are present,
-# starts the server, pulls the model, and configures pi.
+# SuperServe installer: sets up SuperServe's Python environment, makes sure
+# Ollama and a coding model are present, and configures pi.
 #
 # Usage:
-#   ./install.sh                  # default model deepseek-coder-v2:lite
-#   MODEL=deepseek-coder-v2:16b ./install.sh
+#   ./install.sh                  # default model qwen2.5-coder:7b
+#   MODEL=qwen2.5-coder:14b ./install.sh
 #
 # Ollama is installed user-locally under ~/.SuperServe/.ollama so it works
 # without a root/sudo terminal.
@@ -47,6 +47,17 @@ ensure_ollama() {
   echo "Installed Ollama at ${LOCAL_BIN}"
 }
 
+ensure_python_env() {
+  echo "Setting up SuperServe's Python environment (.venv)..."
+  if [[ ! -x "${SELF_DIR}/.venv/bin/python" ]]; then
+    python3 -m venv "${SELF_DIR}/.venv"
+  fi
+  "${SELF_DIR}/.venv/bin/pip" install --quiet --upgrade pip
+  "${SELF_DIR}/.venv/bin/pip" install --quiet -e "${SELF_DIR}"
+  echo "Python environment ready."
+}
+
+ensure_python_env
 ensure_ollama
 
 echo "Starting Ollama server..."
@@ -58,7 +69,8 @@ echo "Pulling model ${MODEL}..."
 
 echo
 echo "=== Writing pi integration ==="
-"${SELF_DIR}/bin/superserve" pi-install --model "${MODEL}"
+"${SELF_DIR}/bin/superserve" models use "${MODEL}"
+"${SELF_DIR}/bin/superserve" pi install --model "${MODEL}"
 
 echo "=== Making superserve available everywhere ==="
 mkdir -p "${HOME}/.local/bin"
@@ -66,7 +78,7 @@ ln -sf "${SELF_DIR}/bin/superserve" "${HOME}/.local/bin/superserve"
 echo "Linked superserve into ${HOME}/.local/bin"
 
 echo "=== Starting tool proxy ==="
-"${SELF_DIR}/bin/superserve" serve || true
+"${SELF_DIR}/bin/superserve" proxy start || true
 
 echo
 echo "=== Done. Sanity check ==="
@@ -75,4 +87,4 @@ echo "=== Done. Sanity check ==="
 echo
 echo "Next steps:"
 echo "  1. In pi: run /reload, then /model to select the SuperServe model."
-echo "  2. Or run: ${SELF_DIR}/bin/superserve chat  (raw local test)"
+echo "  2. Or just run: superserve   (chat with the agent in any folder)"

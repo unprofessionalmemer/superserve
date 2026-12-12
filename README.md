@@ -32,92 +32,119 @@ executes the tool and reads the result.
 ## Quick start
 
 ```bash
-# superserve is on your PATH, so you can run it from any directory
-superserve up          # start the backend + proxy
-superserve chat        # start a standalone chat
-superserve ask "..."   # one-shot question
-superserve doctor      # health check
+./install.sh           # once: Python environment, Ollama, a model, pi setup
+superserve             # chat with the agent in the current folder
 ```
 
-Then, inside pi:
+`superserve` is on your `PATH`, so run it from whichever project you're working
+in. The chat starts the model server by itself if it isn't running.
 
-1. Run `/reload` (or restart pi)
-2. Run `/model` and select your SuperServe model
-3. Or press `Ctrl+P` to cycle models to your SuperServe model
+To use SuperServe's model inside pi instead, run `superserve up`, then in pi run
+`/reload` and pick the SuperServe model with `/model` (or `Ctrl+P`).
 
-## CLI reference
+## Commands
+
+Run `superserve -h` for this overview, or `superserve <command> -h` for a
+command's options.
 
 ```text
-# Start everything (server + proxy) with one command
-superserve up             Start server + proxy
-superserve down           Stop server + proxy
-superserve go             Start everything, then begin a chat
+Chat
+  superserve                 chat with the agent in this folder
+  superserve chat -c         continue the last chat in this folder
+  superserve chat -r <id>    resume a saved chat (see `sessions`)
+  superserve ask "<q>"       one question, answer printed
 
-# Use SuperServe directly (no pi needed)
-superserve chat           Interactive chat REPL
-superserve ask "question"  One-shot query
+Server
+  superserve up / down       start / stop the model server and the pi proxy
+  superserve status          what is running and installed
+  superserve doctor          check the whole setup and suggest fixes
 
-# Manage the engine
-superserve start          Start the Ollama model server
-superserve stop           Stop the Ollama model server
-superserve serve          Start the tool-call proxy for pi (:11435)
-superserve stop-proxy     Stop the tool-call proxy
+Models
+  superserve models          list downloaded models (size, tool support)
+  superserve models pull X   download a model
+  superserve models use X    make a model the default
 
-# Install / configure
-superserve install        Install the Ollama backend
-superserve pull --model   Download the model
-superserve pi-install     Write pi's models.json integration
-superserve setup          Full one-shot setup
-superserve status         Show runtime status
-superserve doctor         Check the whole setup
+Sessions & settings
+  superserve sessions        list saved chats (--all for every folder)
+  superserve config          show settings
+  superserve config set K V  change one (model, auto_approve)
+
+Setup & pi
+  superserve setup           install Ollama, download the model, set up pi
+  superserve pi install      point the pi coding agent at SuperServe
+  superserve proxy start     the tool-call proxy pi talks to (also: stop)
 ```
 
-### Standalone use (no pi)
+`chat` and `ask` take `-m/--model <name>` to use another model for one run and
+`-y/--yes` to skip approval questions. These work on plain `superserve` too:
+`superserve -m qwen2.5-coder:7b`.
 
-`superserve chat` is a **full coding agent**, not just a chat. It talks to the
-local model with a tool set — `bash`, `read`, `write`, `edit`, `ls` — so it can
-run commands, browse and edit the filesystem, and answer in text, exactly like
-pi but without pi involved. `edit` replaces one exact snippet in a file, so the
-model can change a few lines without rewriting (and possibly mangling) the
-whole file. It keeps conversation memory and slash commands:
+The older command names (`start`, `stop`, `serve`, `stop-proxy`, `go`, `pull`,
+`pi-install`, `install`) still work, but they're no longer listed.
 
-```
-/help    /clear    /model    /auto    /exit (or Ctrl+D)
-```
+## The chat
 
-Answers **stream** as the model writes them, so text appears word by word
-instead of all at once at the end. Press **Ctrl+C** while SuperServe is
-answering to stop the reply and get your prompt back. When there is nothing
-to show yet — the model is loading, or it is writing out a tool call such as a
-whole file — a `⋯ thinking 5s` / `⋯ preparing a tool call 12s` status line
-counts up so you know it is still working. Raw tool-call JSON is never shown.
+The chat is a **full coding agent**, not just a chat. It talks to the local
+model with a tool set — `bash`, `read`, `write`, `edit`, `ls` — so it can run
+commands, browse and edit files, and answer in text, like pi but without pi
+involved. `edit` replaces one exact snippet in a file, so the model can change a
+few lines without rewriting (and possibly mangling) the whole file.
+
+- **Answers are rendered markdown**, streamed as the model writes them: headings,
+  lists and syntax-highlighted code instead of raw `**` and backticks.
+- **Keys:** Enter sends · **Alt+Enter** adds a new line · **↑ / ↓** go through
+  earlier messages (kept between chats) · **Ctrl+C** stops the current reply ·
+  **Ctrl+D** quits.
+- **Commands:** `/help`, `/model [name]` (show or switch the model for this
+  chat), `/auto` (toggle approvals), `/clear` (fresh conversation),
+  `/sessions`, `/resume <id>`, `/exit`. Press Tab after `/` to complete.
+- **Every chat is saved** as you go, under `~/.local/share/superserve/sessions`.
+  `superserve chat -c` picks up the last one in the current folder;
+  `superserve sessions` lists them.
+- When there is nothing to show yet — the model is loading, or it is writing out
+  a tool call such as a whole file — a `⋯ thinking 5s` / `⋯ preparing a tool
+  call 12s` status counts up so you know it's still working.
 
 **SuperServe asks before it changes anything.** Before running a `bash`
-command, writing a file or editing one, it shows you what it wants to do and
-waits for an answer:
+command, writing a file or editing one, it shows what it wants to do, as a
+highlighted command, the file's contents, or a diff, and waits:
 
 ```
-  SuperServe wants to edit demo.txt
-    - beta
-    + BETA
-  Allow? [y]es / [n]o / [a]lways this session:
+╭─ SuperServe wants to edit a file ─────────────╮
+│ demo.txt                                      │
+│ -beta                                         │
+│ +BETA                                         │
+╰───────────────────────────────────────────────╯
+  Allow? yes / no / always this session (Enter = no) ›
 ```
 
-Pressing Enter means no. `a` allows everything for the rest of the session, and
-`/auto` turns asking off and on. Pass `-y`/`--yes` to `chat`, `ask` or `go` to
-skip the questions entirely. If there is no terminal to ask on (for example
-`superserve ask ... < /dev/null` in a script) and `--yes` is not given,
-commands and file changes are declined rather than run unattended. `read` and
-`ls` never ask.
+Pressing Enter means no. `a` allows everything for the rest of the chat, and
+`/auto` turns asking off and on. `-y/--yes` (or `superserve config set
+auto_approve true`) skips the questions entirely. `read` and `ls` never ask.
 
-For something non-interactive, `superserve ask "..."` runs one agentic turn and
-prints the answer:
+### One-off questions
+
+`superserve ask "..."` runs one agent turn and prints the answer: rendered in a
+terminal, plain text when piped. Text piped in is added to the question:
 
 ```bash
-superserve up
-superserve ask "run ls in my home dir and tell me what's there"
-superserve ask "create a file hello.py and write a hello-world program to it"
+superserve ask "what does the Makefile in this folder do?"
+cat app.py | superserve ask "is there a bug in this?"
+git diff | superserve ask "write a commit message for this" > msg.txt
 ```
+
+With no terminal to ask on and without `--yes`, commands and file changes are
+declined rather than run unattended.
+
+### Settings
+
+`superserve config` shows the settings, stored in
+`~/.config/superserve/config.json`:
+
+| setting        | default             | meaning                                        |
+|----------------|---------------------|------------------------------------------------|
+| `model`        | `qwen2.5-coder:14b` | model for chat and ask (`superserve models use`) |
+| `auto_approve` | `false`             | run commands and file changes without asking   |
 
 ## Where Ollama lives
 
@@ -129,11 +156,11 @@ under this project, with the binary at:
 ~/.SuperServe/.ollama/bin/ollama
 ```
 
-The CLI auto-detects this location, so `superserve start`/`status`/`doctor`
+The CLI auto-detects this location, so `superserve up`/`status`/`doctor`
 work whether Ollama is on your `PATH` or only in the project directory.
 
 The `superserve` command itself is linked into `~/.local/bin` (which is on
-`PATH`), so it can be run from any directory. `superserve pi-install` recreates
+`PATH`), so it can be run from any directory. `superserve pi install` recreates
 that link automatically.
 
 Small local models can be over-eager to call tools, turning a simple text question
@@ -166,14 +193,15 @@ SuperServe defaults to **`qwen2.5-coder:14b`** because it supports the **tool ca
 
 A smaller 7b model is available if you prefer speed over accuracy:
 ```bash
-./bin/superserve setup --model qwen2.5-coder:7b
-./bin/superserve pi-install --model qwen2.5-coder:7b
+superserve models pull qwen2.5-coder:7b
+superserve models use qwen2.5-coder:7b      # default for chat and ask
+superserve pi install -m qwen2.5-coder:7b   # and for pi
 ```
 
 ## How pi integration works
 
 pi accepts **OpenAI-compatible endpoints** through its `models.json` file
-(`~/.pi/agent/models.json`). SuperServe's `pi-install` command writes this
+(`~/.pi/agent/models.json`). SuperServe's `pi install` command writes this
 config:
 
 ```json
@@ -199,7 +227,11 @@ API key `ollama` is required by pi but ignored by Ollama.
 ## Development
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
-python -m pytest tests/
+python3 -m venv .venv && .venv/bin/pip install -e . pytest
+.venv/bin/python -m pytest tests/
 ```
+
+The terminal UI uses [rich](https://github.com/Textualize/rich) and
+[prompt_toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit).
+`bin/superserve` runs itself with `.venv`'s Python when that exists, so the
+`superserve` command on your `PATH` always has them.

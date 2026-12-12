@@ -1,4 +1,8 @@
-"""Command-line entry point for SuperServe."""
+"""Command-line entry point for SuperServe.
+
+`superserve` on its own opens a chat. Everything else is a subcommand; run
+`superserve -h` for the overview.
+"""
 
 import argparse
 import json
@@ -7,12 +11,12 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
-from . import __version__
+from . import __version__, config
 
-DEFAULT_MODEL = "qwen2.5-coder:14b"
-OLlama_BIN_CANDIDATES = ["ollama"]
+DEFAULT_MODEL = config.DEFAULT_MODEL
 OLLAMA_ENDPOINT = "http://localhost:11434"
 OLLAMA_COMPAT_ENDPOINT = "http://localhost:11434/v1"
 
@@ -36,6 +40,19 @@ AGENT_DIR = Path(os.environ.get("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduse
 LOCAL_OLlama_DIR = Path(__file__).resolve().parent.parent / ".ollama"
 
 
+def _ui():
+    """The rich UI module, with a clear message if its packages are missing."""
+    try:
+        from . import ui
+        return ui
+    except ImportError as e:
+        sys.stderr.write(
+            f"SuperServe's terminal UI needs the 'rich' and 'prompt_toolkit' packages ({e}).\n"
+            f"Install them with:  {Path(__file__).resolve().parent.parent}/install.sh\n"
+            "or:  pip install rich prompt_toolkit\n")
+        raise SystemExit(1)
+
+
 def _which(cmd):
     return shutil.which(cmd)
 
@@ -51,58 +68,34 @@ def _ollama_bin():
 def _run(args, capture=False, check=True):
     # Substitute a properly-resolved ollama path if the first arg is 'ollama'.
     if args and args[0] == "ollama":
-        args = [(_ollama_bin() if _ollama_bin() else "ollama")] + args[1:]
-    print(f"  $ {' '.join(args)}")
+        args = [_ollama_bin()] + args[1:]
+    env = {**os.environ, "OLLAMA_HOST": OLLAMA_ENDPOINT}
     try:
         if capture:
-            return subprocess.run(args, capture_output=True, text=True, env={**os.environ, "OLLAMA_HOST": OLLAMA_ENDPOINT})
-        return subprocess.run(args, check=check, env={**os.environ, "OLLAMA_HOST": OLLAMA_ENDPOINT})
+            return subprocess.run(args, capture_output=True, text=True, env=env)
+        return subprocess.run(args, check=check, env=env)
     except FileNotFoundError:
-        print(f"  [ERROR] '{args[0]}' not found on PATH. Is the backend installed?")
-        print("          Run `superserve install` first.")
+        print(f"  [ERROR] '{args[0]}' not found. Is the backend installed?")
+        print("          Run `superserve setup` first.")
         raise SystemExit(1)
 
 
-def cmd_doctor(args):
-    """Check that all required pieces are present."""
-    print("=== SuperServe doctor ===")
+def _model(args):
+    """The model to use: -m if given, else the configured default."""
+    return getattr(args, "model", None) or config.get("model")
 
-    ollama = _ollama_bin()
-    if ollama and ollama != "ollama":
-        print(f"[OK]   Ollama: {ollama}")
-    elif _which("ollama"):
-        print(f"[OK]   Ollama: {_which('ollama')}")
-    else:
-        print("[MISS] Ollama is not installed. Run `superserve install` (or `ollama install`).")
 
-    running = is_ollama_running()
-    if running:
-        print(f"[OK]   Ollama server: running at {OLLAMA_ENDPOINT}")
-    else:
-        print(f"[MISS] Ollama server is not running. Run `superserve start`.")
+# ---------------------------------------------------------------------------
+# Server state
+# ---------------------------------------------------------------------------
 
-    if is_proxy_running():
-        print(f"[OK]   tool proxy: running at {PROXY_ENDPOINT}")
-    else:
-        print(f"[MISS] tool proxy is not running. Run `superserve serve`.")
-
-    if running:
-        models = list_models()
-        print(f"[INFO] Installed models: {', '.join(models) if models else '(none)'}")
-
-    pi_path = _which("pi")
-    print(f"[{'OK' if pi_path else 'MISS'}]   pi coding agent: {pi_path or 'not found'}")
-
-    pi_config = AGENT_DIR / "models.json"
-    if pi_config.exists() and "ollama" in pi_config.read_text():
-        print(f"[OK]   pi integration: {pi_config}")
-    else:
-        print(f"[MISS] pi integration not installed. Run `superserve pi-install`.")
+def cmd_instance_has_ollama():
+    """True if an usable ollama binary exists (PATH or user-local)."""
+    return (_ollama_bin() != "ollama") or _which("ollama") is not None
 
 
 def is_ollama_running(silent=False):
     """Determine whether the local Ollama server is up by asking it directly."""
-    import urllib.request
     try:
         with urllib.request.urlopen(f"{OLLAMA_ENDPOINT}/api/tags", timeout=3) as resp:
             return resp.status == 200
@@ -110,114 +103,464 @@ def is_ollama_running(silent=False):
         return False
 
 
+def is_proxy_running():
+    """Return True if the SuperServe proxy is listening on PROXY_ENDPOINT."""
+    try:
+        with urllib.request.urlopen(f"{PROXY_ENDPOINT}/v1/models", timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def _api(path, payload=None, timeout=10):
+    """GET (or POST payload to) the Ollama API; returns parsed JSON or None."""
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(f"{OLLAMA_ENDPOINT}{path}", data=data,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
 def list_models():
     """Return the list of installed model tags, or empty on failure."""
-    result = _run(["ollama", "list"], capture=True, check=False)
-    if result.returncode != 0:
-        return []
-    tags = []
-    for line in result.stdout.strip().splitlines():
-        # First line is the header; each row starts with the NAME.
-        parts = line.split()
-        if parts and parts[0] not in ("NAME", ""):
-            tags.append(parts[0])
-    return tags
+    data = _api("/api/tags") or {}
+    return sorted(m.get("name", "") for m in data.get("models", []))
 
+
+def model_details():
+    """Installed models with size, parameter count and tool support."""
+    data = _api("/api/tags") or {}
+    out = []
+    for m in data.get("models", []):
+        name = m.get("name", "")
+        show = _api("/api/show", {"model": name}) or {}
+        caps = show.get("capabilities")
+        out.append({
+            "name": name,
+            "size": m.get("size", 0),
+            "params": (m.get("details") or {}).get("parameter_size", ""),
+            "tools": None if caps is None else "tools" in caps,
+        })
+    return sorted(out, key=lambda r: r["name"])
+
+
+def _start_background(cmd):
+    """Start a long-running helper in its own session, so Ctrl+C in a chat
+    (or closing this terminal) doesn't take it down with it."""
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def _wait_for(check, seconds=30):
+    for _ in range(seconds * 4):
+        if check():
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def start_ollama():
+    """Start the Ollama server if needed. Returns True once it is up."""
+    if is_ollama_running():
+        return True
+    if not cmd_instance_has_ollama():
+        return False
+    _start_background([_ollama_bin(), "serve"])
+    return _wait_for(is_ollama_running)
+
+
+def ensure_server(model=None):
+    """Make sure Ollama is up (starting it if needed) and, if given, that the
+    model is downloaded. Exits with a helpful message otherwise."""
+    ui = _ui()
+    if not is_ollama_running():
+        if not cmd_instance_has_ollama():
+            ui.console.print("[red]Ollama isn't installed.[/] Run [bold]superserve setup[/].")
+            raise SystemExit(1)
+        with ui.console.status("Starting the model server…", spinner="dots"):
+            ok = start_ollama()
+        if not ok:
+            ui.console.print("[red]The model server didn't start within 30s.[/] "
+                             "Try [bold]superserve doctor[/].")
+            raise SystemExit(1)
+    if model:
+        installed = list_models()
+        if installed and model not in installed:
+            ui.console.print(f"[red]The model {model} isn't downloaded.[/]")
+            ui.console.print(f"  download it:    [bold]superserve models pull {model}[/]")
+            ui.console.print(f"  or use another: [bold]superserve -m {installed[0]}[/]  "
+                             f"[dim](installed: {', '.join(installed)})[/]")
+            raise SystemExit(1)
+
+
+# ---------------------------------------------------------------------------
+# Chat
+# ---------------------------------------------------------------------------
+
+def cmd_chat(args):
+    """Start the interactive chat (no pi required)."""
+    model = _model(args)
+    resume = None
+    cwd = os.getcwd()
+    if getattr(args, "continue_", False):
+        resume = config.latest_session(cwd)
+        if resume is None:
+            _ui().console.print("[dim]No earlier chat in this folder; starting a new one.[/]")
+    elif getattr(args, "resume", None):
+        try:
+            resume = config.load_session(args.resume)
+        except KeyError as e:
+            _ui().console.print(f"[red]{e.args[0]}[/]  [dim](see: superserve sessions)[/]")
+            raise SystemExit(1)
+    if resume and not getattr(args, "model", None):
+        model = resume.get("model") or model
+    ensure_server(model)
+    from .chat import chat_loop
+    auto = getattr(args, "yes", False) or bool(config.get("auto_approve"))
+    try:
+        chat_loop(model, auto_approve=auto, resume=resume)
+    except KeyboardInterrupt:
+        print()
+
+
+def cmd_ask(args):
+    """One question, answer printed. Input piped in is added to the question."""
+    prompt = " ".join(args.prompt or []).strip()
+    piped = ""
+    if not sys.stdin.isatty():
+        piped = sys.stdin.read()
+    if piped.strip():
+        prompt = (prompt + "\n\n" if prompt else "") + piped
+    if not prompt.strip():
+        print('Usage: superserve ask "your question"   (or pipe text in: cat f | superserve ask "explain")')
+        raise SystemExit(1)
+    model = _model(args)
+    if sys.stdout.isatty():
+        ensure_server(model)
+    elif not is_ollama_running() and not start_ollama():
+        sys.stderr.write("The model server isn't running and couldn't be started. "
+                         "Run `superserve doctor`.\n")
+        raise SystemExit(1)
+    from .chat import ask_once
+    auto = getattr(args, "yes", False) or bool(config.get("auto_approve"))
+    try:
+        ask_once(model, prompt, auto_approve=auto)
+    except RuntimeError as e:
+        sys.stderr.write(f"⚠ {e}\n")
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        print()
+        raise SystemExit(130)
+
+
+# ---------------------------------------------------------------------------
+# Server commands
+# ---------------------------------------------------------------------------
 
 def cmd_start(args):
     """Start the Ollama server (the model runtime) in the background."""
-    print(f"Starting Ollama server at {OLLAMA_ENDPOINT} ...")
-    if is_ollama_running(silent=True):
-        print("Ollama server is already running.")
+    ui = _ui()
+    if is_ollama_running():
+        ui.console.print(f"[green]✓[/] model server already running at {OLLAMA_ENDPOINT}")
         return
-    subprocess.Popen([_ollama_bin(), "serve"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(30):
-        if is_ollama_running(silent=True):
-            print(f"Ollama server is running at {OLLAMA_ENDPOINT}")
-            return
-        time.sleep(1)
-    print("Ollama server did not start within 30s; check the logs.")
+    with ui.console.status("Starting the model server…", spinner="dots"):
+        ok = start_ollama()
+    if ok:
+        ui.console.print(f"[green]✓[/] model server running at {OLLAMA_ENDPOINT}")
+    else:
+        ui.console.print("[red]✗ the model server didn't start within 30s[/] "
+                         "[dim](is Ollama installed? try superserve doctor)[/]")
 
 
 def cmd_stop(args):
     """Stop the Ollama server."""
-    print("Stopping Ollama server ...")
-    # Best-effort: stop the daemon process.
-    for pat in ("ollama serve", "'ollama serve'", "ollama"):
-        _run(["pkill", "-f", pat], capture=True, check=False)
+    ui = _ui()
+    # Match the process name exactly, so unrelated commands that merely
+    # mention "ollama" are left alone.
+    _run(["pkill", "-x", "ollama"], capture=True, check=False)
+    if _wait_for(lambda: not is_ollama_running(), seconds=5):
+        ui.console.print("[green]✓[/] model server stopped")
+    else:
+        ui.console.print("[yellow]the model server is still answering[/] "
+                         "[dim](it may be a system service: try systemctl stop ollama)[/]")
 
 
-def cmd_instance_has_ollama():
-    """True if an usable ollama binary exists (PATH or user-local)."""
-    return (_ollama_bin() != "ollama") or _which("ollama") is not None
+def cmd_serve(args):
+    """Start the SuperServe proxy (rewrites tool calls for pi)."""
+    ui = _ui()
+    if is_proxy_running():
+        ui.console.print(f"[green]✓[/] pi proxy already running at {PROXY_ENDPOINT}")
+        return
+    script = Path(__file__).resolve().parent / "proxy.py"
+    _start_background([sys.executable, str(script), "--port", "11435",
+                       "--upstream", OLLAMA_ENDPOINT])
+    with ui.console.status("Starting the pi proxy…", spinner="dots"):
+        ok = _wait_for(is_proxy_running)
+    if ok:
+        ui.console.print(f"[green]✓[/] pi proxy running at {PROXY_ENDPOINT}")
+    else:
+        ui.console.print("[red]✗ the pi proxy didn't start within 30s[/]")
 
+
+def cmd_stop_proxy(args):
+    """Stop the SuperServe proxy process."""
+    _run(["pkill", "-f", "superserve/proxy.py"], capture=True, check=False)
+    _ui().console.print("[green]✓[/] pi proxy stopped")
+
+
+def cmd_up(args):
+    """Start both the model server and the tool proxy with one command."""
+    cmd_start(args)
+    cmd_serve(args)
+    ui = _ui()
+    ui.console.print()
+    ui.console.print("  chat:   [bold]superserve[/]")
+    ui.console.print('  ask:    [bold]superserve ask "…"[/]')
+    ui.console.print("  pi:     /model → SuperServe")
+
+
+def cmd_down(args):
+    """Stop both the proxy and the model server."""
+    cmd_stop_proxy(args)
+    cmd_stop(args)
+
+
+def cmd_go(args):
+    """Old name for `superserve`: start the server and pi proxy, then chat."""
+    if start_ollama():
+        cmd_serve(args)
+    cmd_chat(args)
+
+
+def cmd_status(args):
+    """Print current runtime state."""
+    ui = _ui()
+    t = ui.status_table()
+    running = is_ollama_running()
+    installed = cmd_instance_has_ollama()
+    ui.check_row(t, installed, "Ollama", _ollama_bin() if installed else "not installed",
+                 "superserve setup")
+    ui.check_row(t, running, "model server",
+                 f"running at {OLLAMA_ENDPOINT}" if running else "not running",
+                 "superserve up (chat starts it too)")
+    proxy = is_proxy_running()
+    ui.check_row(t, proxy if proxy else None, "pi proxy",
+                 f"running at {PROXY_ENDPOINT}" if proxy else "not running (only pi needs it)")
+    model = config.get("model")
+    models = list_models() if running else []
+    if running:
+        ui.check_row(t, model in models, "default model", model,
+                     f"superserve models pull {model}")
+        ui.check_row(t, None, "downloaded", ", ".join(models) or "(none)")
+    else:
+        ui.check_row(t, None, "default model", model)
+    pi_cfg = AGENT_DIR / "models.json"
+    pi_ok = pi_cfg.exists() and "ollama" in pi_cfg.read_text()
+    ui.check_row(t, pi_ok if pi_ok else None, "pi integration",
+                 "installed" if pi_ok else "not installed (superserve pi install)")
+    ui.console.print(t)
+
+
+def cmd_doctor(args):
+    """Check that all required pieces are present, with fixes."""
+    ui = _ui()
+    ui.console.print("[bold]Checking SuperServe…[/]")
+    t = ui.status_table()
+    installed = cmd_instance_has_ollama()
+    ui.check_row(t, installed, "Ollama", _ollama_bin() if installed else "not installed",
+                 "superserve setup")
+    running = is_ollama_running()
+    ui.check_row(t, running, "model server",
+                 f"running at {OLLAMA_ENDPOINT}" if running else "not running",
+                 "superserve up")
+    model = config.get("model")
+    if running:
+        details = {m["name"]: m for m in model_details()}
+        ui.check_row(t, model in details, "default model", model,
+                     f"superserve models pull {model}")
+        if model in details and details[model]["tools"] is False:
+            ui.check_row(t, False, "tool support", f"{model} can't use tools",
+                         "pick a tool-capable model: superserve models")
+    else:
+        ui.check_row(t, None, "default model", f"{model} (start the server to check it)")
+    ui.check_row(t, is_proxy_running() or None, "pi proxy",
+                 "running" if is_proxy_running() else "not running (only pi needs it)")
+    pi_path = _which("pi")
+    ui.check_row(t, True if pi_path else None, "pi agent", pi_path or "not found (optional)")
+    pi_cfg = AGENT_DIR / "models.json"
+    pi_ok = pi_cfg.exists() and "ollama" in pi_cfg.read_text()
+    ui.check_row(t, pi_ok if pi_path else (pi_ok or None), "pi integration",
+                 str(pi_cfg) if pi_ok else "not installed", "superserve pi install")
+    try:
+        import prompt_toolkit  # noqa: F401
+        import rich  # noqa: F401
+        ui.check_row(t, True, "terminal UI", "rich + prompt_toolkit")
+    except ImportError:
+        ui.check_row(t, False, "terminal UI", "packages missing", "./install.sh")
+    ui.console.print(t)
+
+
+# ---------------------------------------------------------------------------
+# Models, sessions, config
+# ---------------------------------------------------------------------------
+
+def _human_size(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit in ("GB", "TB") else f"{n:.0f} {unit}"
+        n /= 1024
+
+
+def cmd_models(args):
+    """List downloaded models."""
+    ui = _ui()
+    ensure_server()
+    from rich.table import Table
+    default = config.get("model")
+    details = model_details()
+    if not details:
+        ui.console.print("No models downloaded yet. Try: [bold]superserve models pull "
+                         f"{DEFAULT_MODEL}[/]")
+        return
+    table = Table(box=None, padding=(0, 2), header_style="dim")
+    table.add_column("")
+    table.add_column("model", style="bold")
+    table.add_column("params", justify="right")
+    table.add_column("size", justify="right")
+    table.add_column("tools", justify="center")
+    for m in details:
+        tools = {True: "[green]✓[/]", False: "[red]✗[/]", None: "[dim]?[/]"}[m["tools"]]
+        table.add_row("[cyan]●[/]" if m["name"] == default else "", m["name"],
+                      m["params"], _human_size(m["size"]), tools)
+    ui.console.print(table)
+    ui.console.print("[dim]● default · chat and ask need a model with tools ✓ · "
+                     "change the default with: superserve models use <name>[/]")
+
+
+def cmd_models_pull(args):
+    """Download a model (Ollama shows its own progress)."""
+    ensure_server()
+    result = _run(["ollama", "pull", args.name], check=False)
+    raise SystemExit(result.returncode)
+
+
+def cmd_models_use(args):
+    """Make a model the default for chat and ask."""
+    ui = _ui()
+    name = args.name
+    if is_ollama_running():
+        models = list_models()
+        if models and name not in models:
+            matches = [m for m in models if m.startswith(name)]
+            if len(matches) == 1:
+                name = matches[0]
+            else:
+                ui.console.print(f"[yellow]{name} isn't downloaded yet[/] — download it with "
+                                 f"[bold]superserve models pull {name}[/]")
+    config.set_value("model", name)
+    ui.console.print(f"[green]✓[/] default model is now [bold]{name}[/]")
+    pi_cfg = AGENT_DIR / "models.json"
+    if pi_cfg.exists() and "ollama" in pi_cfg.read_text():
+        ui.console.print(f"[dim]pi still uses its own setting; update it with: "
+                         f"superserve pi install -m {name}[/]")
+
+
+def cmd_sessions(args):
+    """List saved chats."""
+    ui = _ui()
+    cwd = os.getcwd()
+    found = config.list_sessions(cwd=None if args.all else cwd, limit=args.limit)
+    if not found:
+        where = "" if args.all else " in this folder (use --all for every folder)"
+        ui.console.print(f"[dim]No saved chats{where}.[/]")
+        return
+    ui.console.print(ui.sessions_table(found, cwd))
+    ui.console.print("[dim]continue one with: superserve chat -r <id>  ·  "
+                     "the latest here: superserve chat -c[/]")
+
+
+def cmd_config(args):
+    """Show settings."""
+    ui = _ui()
+    from rich.table import Table
+    values = config.load()
+    table = Table(box=None, padding=(0, 2), header_style="dim")
+    table.add_column("setting", style="cyan")
+    table.add_column("value", style="bold")
+    table.add_column("", style="dim")
+    for key, (default, desc) in config.SETTINGS.items():
+        value = values[key]
+        shown = str(value).lower() if isinstance(value, bool) else str(value)
+        table.add_row(key, shown, desc + ("" if value != default else "  (default)"))
+    ui.console.print(table)
+    ui.console.print(f"[dim]{config.config_path()}  ·  change with: superserve config set <key> <value>[/]")
+
+
+def cmd_config_set(args):
+    ui = _ui()
+    try:
+        value = config.set_value(args.key, args.value)
+    except (KeyError, ValueError) as e:
+        ui.console.print(f"[red]{e.args[0]}[/]")
+        raise SystemExit(1)
+    shown = str(value).lower() if isinstance(value, bool) else value
+    ui.console.print(f"[green]✓[/] {args.key} = [bold]{shown}[/]")
+
+
+def cmd_config_path(args):
+    print(config.config_path())
+
+
+# ---------------------------------------------------------------------------
+# Setup & pi
+# ---------------------------------------------------------------------------
 
 def cmd_install(args):
     """Install the Ollama backend if missing."""
     if cmd_instance_has_ollama():
         print(f"Ollama is already installed ({_ollama_bin()}).")
         return
-
-    platform = sys.platform
-    print(f"Installing Ollama for platform: {platform}")
-    print("NOTE: Automatic install is only supported on macOS/Linux via the official script.")
-    print("Run the official installer (Linux/macOS):")
-    print("  curl -fsSL https://ollama.com/install.sh | sh")
-    print("Then come back and run `superserve setup`.")
-    if os.environ.get("SUPERSERVE_NONINTERACTIVE"):
-        sys.exit(0)
-    if platform in ("linux", "darwin"):
-        resp = input("Run the official install script now? [y/N] ").strip().lower()
-        if resp == "y":
-            _run(["curl", "-fsSL", "https://ollama.com/install.sh"], check=False)
+    installer = Path(__file__).resolve().parent.parent / "install.sh"
+    print("Ollama isn't installed. SuperServe's installer can set it up for you")
+    print(f"(without sudo, under {LOCAL_OLlama_DIR}):")
+    print(f"  {installer}")
+    print("or install it system-wide with the official script from https://ollama.com")
 
 
 def cmd_pull(args):
-    """Download the DeepSeek Coder model into Ollama."""
-    model = args.model or DEFAULT_MODEL
-    print(f"Pulling model {model} ...")
-    _run(["ollama", "pull", model], check=False)
+    """Old name for `models pull`."""
+    args.name = _model(args)
+    cmd_models_pull(args)
 
 
 def cmd_setup(args):
     """One-shot setup: install backend, pull model, write pi integration."""
-    model = args.model or DEFAULT_MODEL
-    print("=== SuperServe setup ===")
-
+    model = _model(args)
+    ui = _ui()
+    ui.console.print("[bold]Setting up SuperServe[/]")
     if not cmd_instance_has_ollama():
         cmd_install(args)
-
-    if not is_ollama_running():
-        print("Starting Ollama server ...")
-        subprocess.Popen([_ollama_bin(), "serve"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Give the server time to come up.
-        for _ in range(30):
-            if is_ollama_running():
-                break
-            time.sleep(1)
-
-    installed = list_models()
-    if model not in installed:
-        print(f"Pulling {model} ...")
+        raise SystemExit(1)
+    ensure_server()
+    if model not in list_models():
+        ui.console.print(f"Downloading {model} …")
         _run(["ollama", "pull", model], check=False)
     else:
-        print(f"Model {model} already installed.")
-
+        ui.console.print(f"[green]✓[/] {model} already downloaded")
+    config.set_value("model", model)
     cmd_pi_install(args)
-
-    print("\nStarting tool proxy ...")
     cmd_serve(args)
-
-    print("\n=== Quick test ===")
-    cmd_chat(args)
-    print("\nSetup complete. Run `superserve status` to verify, then use pi.")
+    ui.console.print()
+    cmd_doctor(args)
+    ui.console.print("\n[green]Setup complete.[/] Start chatting with [bold]superserve[/].")
 
 
 def cmd_pi_install(args):
     """Write the pi models.json integration pointing at SuperServe."""
-    model = args.model or DEFAULT_MODEL
+    model = _model(args)
     pi_config = AGENT_DIR / "models.json"
 
     payload = {
@@ -268,7 +611,6 @@ def cmd_pi_install(args):
 def _ensure_global_command():
     """Symlink the superserve launcher into a user-local bin dir on PATH so it
     can be run from any working directory, not just the project folder."""
-    import shutil as _shutil
     this = Path(__file__).resolve().parent.parent / "bin" / "superserve"
     if not this.is_file():
         return
@@ -313,225 +655,117 @@ def _ensure_user_instructions():
     print(f"Wrote user instructions to {target}")
 
 
-def cmd_status(args):
-    """Print current runtime state."""
-    model = args.model or DEFAULT_MODEL
-    print("=== SuperServe status ===")
-    print(f"Model (default): {model}")
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
 
-    if cmd_instance_has_ollama():
-        print(f"Ollama: installed at {_ollama_bin()}")
-    else:
-        print("Ollama: NOT installed")
-
-    if is_ollama_running():
-        print(f"Server: running at {OLLAMA_ENDPOINT}")
-        models = list_models()
-        print(f"Installed models: {', '.join(models) if models else '(none)'}")
-    else:
-        print("Server: not running")
-
-    if is_proxy_running():
-        print(f"Proxy: running at {PROXY_ENDPOINT}")
-    else:
-        print(f"Proxy: not running (run `superserve serve`)")
-
-    if (AGENT_DIR / "models.json").exists() and "ollama" in (AGENT_DIR / "models.json").read_text():
-        print("pi integration: installed")
-    else:
-        print("pi integration: not installed")
+def _chat_options(p):
+    p.add_argument("-m", "--model", default=None,
+                   help="model to use (default: the configured one, see `superserve models`)")
+    p.add_argument("-y", "--yes", action="store_true",
+                   help="run commands and file changes without asking first")
 
 
-def is_proxy_running():
-    """Return True if the SuperServe proxy is listening on PROXY_ENDPOINT."""
-    try:
-        import urllib.request as u
-        with u.urlopen(f"{PROXY_ENDPOINT}/v1/models", timeout=3) as r:
-            return r.status == 200
-    except Exception:
-        return False
+def build_parser():
+    parser = argparse.ArgumentParser(prog="superserve", add_help=False,
+                                     description="SuperServe: local, zero-cost AI coding agent.")
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--version", action="version", version=f"superserve {__version__}")
+    sub = parser.add_subparsers(dest="command", metavar="<command>")
 
+    def add(name, func, help=None, **kw):
+        p = sub.add_parser(name, help=help, description=help, **kw)
+        p.set_defaults(func=func)
+        return p
 
-def cmd_serve(args):
-    """Start the SuperServe proxy (rewrites tool calls for pi)."""
-    print(f"Starting SuperServe proxy at {PROXY_ENDPOINT} (-> {OLLAMA_ENDPOINT}) ...")
-    if is_proxy_running():
-        print("SuperServe proxy is already running.")
-        return
-    # Launch in background using the same python interpreter.
-    import sys as _sys
-    script = Path(__file__).resolve().parent / "proxy.py"
-    subprocess.Popen(
-        [_sys.executable, str(script), "--port", "11435", "--upstream", OLLAMA_ENDPOINT],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    for _ in range(30):
-        if is_proxy_running():
-            print(f"SuperServe proxy running at {PROXY_ENDPOINT}")
-            return
-        time.sleep(1)
-    print("SuperServe proxy did not start within 30s; check logs.")
+    p = add("chat", cmd_chat, "Chat with the agent in this folder (the default).")
+    _chat_options(p)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("-c", "--continue", dest="continue_", action="store_true",
+                   help="continue the most recent chat in this folder")
+    g.add_argument("-r", "--resume", metavar="ID", help="resume a saved chat (see `sessions`)")
 
+    p = add("ask", cmd_ask, "Ask one question and print the answer.",
+            epilog='Input piped in is added to the question: cat app.py | superserve ask "explain this"')
+    _chat_options(p)
+    p.add_argument("prompt", nargs="*", help="the question")
 
-def cmd_stop_proxy(args):
-    """Stop the SuperServe proxy process."""
-    print("Stopping SuperServe proxy ...")
-    _run(["pkill", "-f", "superserve/proxy.py"], capture=True, check=False)
+    add("up", cmd_up, "Start the model server and the pi proxy.")
+    add("down", cmd_down, "Stop the model server and the pi proxy.")
+    add("status", cmd_status, "Show what is running and installed.")
+    add("doctor", cmd_doctor, "Check the whole setup and suggest fixes.")
 
+    p = add("models", cmd_models, "List, download and choose models.")
+    msub = p.add_subparsers(dest="models_command", metavar="<action>")
+    msub.add_parser("list", help="list downloaded models (the default)").set_defaults(func=cmd_models)
+    mp = msub.add_parser("pull", help="download a model")
+    mp.add_argument("name")
+    mp.set_defaults(func=cmd_models_pull)
+    mp = msub.add_parser("use", help="make a model the default for chat and ask")
+    mp.add_argument("name")
+    mp.set_defaults(func=cmd_models_use)
 
-def cmd_chat(args):
-    """Start the standalone interactive chat (no pi required)."""
-    model = args.model or DEFAULT_MODEL
-    if not is_ollama_running(silent=True):
-        print("Ollama server is not running. Run `superserve up` first.")
-        sys.exit(1)
-    from .chat import chat_loop
-    try:
-        chat_loop(model, auto_approve=getattr(args, "yes", False))
-    except KeyboardInterrupt:
-        print("\nbye")
+    p = add("sessions", cmd_sessions, "List saved chats.")
+    p.add_argument("-a", "--all", action="store_true", help="include chats from every folder")
+    p.add_argument("-n", "--limit", type=int, default=20, help="how many to show (default 20)")
 
+    p = add("config", cmd_config, "Show or change settings.")
+    csub = p.add_subparsers(dest="config_command", metavar="<action>")
+    csub.add_parser("show", help="show settings (the default)").set_defaults(func=cmd_config)
+    cp = csub.add_parser("set", help="change a setting: " + ", ".join(config.SETTINGS))
+    cp.add_argument("key", choices=list(config.SETTINGS))
+    cp.add_argument("value")
+    cp.set_defaults(func=cmd_config_set)
+    csub.add_parser("path", help="print the settings file's location").set_defaults(func=cmd_config_path)
 
-def cmd_ask(args):
-    """One-shot standalone query (no pi required)."""
-    model = args.model or DEFAULT_MODEL
-    if not args.prompt:
-        print("Usage: superserve ask 'your question'")
-        sys.exit(1)
-    if not is_ollama_running(silent=True):
-        print("Ollama server is not running. Run `superserve up` first.")
-        sys.exit(1)
-    from .chat import ask_once
-    try:
-        ask_once(model, args.prompt, auto_approve=getattr(args, "yes", False))
-    except RuntimeError as e:
-        print(f"  ⚠  {e}")
-        sys.exit(1)
+    p = add("setup", cmd_setup, "Install Ollama, download the model, and set up pi.")
+    p.add_argument("-m", "--model", default=None)
 
+    p = add("pi", None, "Set up the pi coding agent to use SuperServe.")
+    psub = p.add_subparsers(dest="pi_command", metavar="<action>", required=True)
+    pp = psub.add_parser("install", help="write pi's models.json for SuperServe")
+    pp.add_argument("-m", "--model", default=None)
+    pp.set_defaults(func=cmd_pi_install)
 
-def cmd_up(args):
-    """Start both the model server and the tool proxy with one command."""
-    print(f"{BANNER}")
-    print("Starting Ollama server and SuperServe proxy...\n")
-    cmd_start(args)
-    cmd_serve(args)
-    print(f"\n{BANNER}")
-    print("All components are up:")
-    print(f"  • Ollama engine   {OLLAMA_ENDPOINT}")
-    print(f"  • tool proxy      {PROXY_ENDPOINT}")
-    print(f"  • pi endpoint     {PROXY_COMPAT_ENDPOINT}")
-    print()
-    print("  Start a chat:    superserve chat")
-    print("  Ask a question:  superserve ask 'hi'")
-    print("  Use with pi:     /model -> SuperServe")
+    p = add("proxy", None, "Start or stop the tool-call proxy pi talks to.")
+    xsub = p.add_subparsers(dest="proxy_command", metavar="<action>", required=True)
+    xsub.add_parser("start", help="start the proxy").set_defaults(func=cmd_serve)
+    xsub.add_parser("stop", help="stop the proxy").set_defaults(func=cmd_stop_proxy)
 
-
-def cmd_down(args):
-    """Stop both the proxy and the model server."""
-    print("Stopping SuperServe...")
-    cmd_stop_proxy(args)
-    cmd_stop(args)
-    print("All components stopped. See you next time!")
-
-
-def cmd_go(args):
-    """Start everything and drop straight into a chat."""
-    # Bring the server and proxy up (quietly, without the full banner) then chat.
-    cmd_start(args)
-    cmd_serve(args)
-    print()
-    cmd_chat(args)
+    # Older command names, kept working but not listed.
+    add("start", cmd_start)
+    add("stop", cmd_stop)
+    add("serve", cmd_serve)
+    add("stop-proxy", cmd_stop_proxy)
+    add("install", cmd_install)
+    p = add("go", cmd_go)
+    _chat_options(p)
+    p = add("pull", cmd_pull)
+    p.add_argument("--model", "-m", default=None)
+    p = add("pi-install", cmd_pi_install)
+    p.add_argument("--model", "-m", default=None)
+    return parser
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(
-        prog="superserve",
-        description="SuperServe - local zero-cost AI coding assistant.",
-    )
-    parser.add_argument("--version", action="version", version=f"superserve {__version__}")
-    sub = parser.add_subparsers(dest="command")
-
-    sub.add_parser("doctor", help="Check the whole setup.")
-
-    p_start = sub.add_parser("start", help="Start the Ollama model server.")
-    p_start.set_defaults(func=cmd_start)
-
-    sub.add_parser("stop", help="Stop the Ollama model server.")
-
-    p_install = sub.add_parser("install", help="Install the Ollama backend.")
-    p_install.set_defaults(func=cmd_install)
-
-    p_pull = sub.add_parser("pull", help="Download the model.")
-    p_pull.add_argument("--model", default=DEFAULT_MODEL)
-    p_pull.set_defaults(func=cmd_pull)
-
-    p_pi = sub.add_parser("pi-install", help="Write the pi models.json integration.")
-    p_pi.add_argument("--model", default=DEFAULT_MODEL)
-    p_pi.set_defaults(func=cmd_pi_install)
-
-    p_setup = sub.add_parser("setup", help="Full one-shot setup (backend + model + pi).")
-    p_setup.add_argument("--model", default=DEFAULT_MODEL)
-    p_setup.set_defaults(func=cmd_setup)
-
-    p_status = sub.add_parser("status", help="Show runtime status.")
-    p_status.add_argument("--model", default=DEFAULT_MODEL)
-    p_status.set_defaults(func=cmd_status)
-
-    p_serve = sub.add_parser("serve", help="Start the tool-call proxy for pi.")
-    p_serve.set_defaults(func=cmd_serve)
-
-    sub.add_parser("stop-proxy", help="Stop the tool-call proxy.")
-
-    p_up = sub.add_parser("up", help="Start the server + proxy together (one command).")
-    p_up.add_argument("--model", default=DEFAULT_MODEL)
-    p_up.set_defaults(func=cmd_up)
-
-    p_down = sub.add_parser("down", help="Stop the server + proxy together.")
-    p_down.set_defaults(func=cmd_down)
-
-    p_go = sub.add_parser("go", help="Start everything and begin a chat.")
-    p_go.add_argument("--model", default=DEFAULT_MODEL)
-    p_go.add_argument("-y", "--yes", action="store_true",
-                      help="Run commands and file changes without asking first.")
-    p_go.set_defaults(func=cmd_go)
-
-    p_ask = sub.add_parser("ask", help="One-shot standalone query (no pi).")
-    p_ask.add_argument("--model", default=DEFAULT_MODEL)
-    p_ask.add_argument("-y", "--yes", action="store_true",
-                      help="Run commands and file changes without asking first.")
-    p_ask.add_argument("prompt", nargs="?", default=None)
-    p_ask.set_defaults(func=cmd_ask)
-
-    p_chat = sub.add_parser("chat", help="Interactive chat (no pi required).")
-    p_chat.add_argument("--model", default=DEFAULT_MODEL)
-    p_chat.add_argument("-y", "--yes", action="store_true",
-                      help="Run commands and file changes without asking first.")
-    p_chat.set_defaults(func=cmd_chat)
-
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["help"]:
+        argv = ["--help"] + argv[1:]
+    # `superserve` alone, or with only chat options, opens a chat.
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--version")):
+        argv = ["chat"] + argv
+    parser = build_parser()
     args = parser.parse_args(argv)
-
-    # Give top-level commands with no subcommand a default action.
-    handlers = {
-        "start": cmd_start,
-        "stop": cmd_stop,
-        "install": cmd_install,
-        "pull": cmd_pull,
-        "pi-install": cmd_pi_install,
-        "setup": cmd_setup,
-        "status": cmd_status,
-        "serve": cmd_serve,
-        "stop-proxy": cmd_stop_proxy,
-        "up": cmd_up,
-        "down": cmd_down,
-        "go": cmd_go,
-        "ask": cmd_ask,
-        "chat": cmd_chat,
-        "doctor": cmd_doctor,
-    }
+    if getattr(args, "help", False) and not args.command:
+        _ui().print_main_help(__version__)
+        return 0
     func = getattr(args, "func", None)
     if func is None:
-        func = handlers.get(args.command)
-    if func is None:
         parser.print_help()
-        sys.exit(0)
+        return 0
     func(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

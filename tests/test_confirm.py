@@ -41,14 +41,6 @@ def test_non_interactive_declines():
     assert confirm("read", {"path": "x"}) is True
 
 
-def test_auto_slash_toggles():
-    confirm = chat.make_confirm(interactive=True)
-    chat._handle_slash("/auto", [], "m", confirm)
-    assert confirm.state["allow_all"] is True
-    chat._handle_slash("/auto", [], "m", confirm)
-    assert confirm.state["allow_all"] is False
-
-
 def _sse(*events):
     """Fake streaming HTTP response made of server-sent events."""
     import io, json

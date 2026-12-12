@@ -52,3 +52,80 @@ def test_pi_install_respects_model_flag(tmp_path):
         assert data["providers"]["ollama"]["models"][0]["id"] == "qwen2.5-coder:7b"
     finally:
         cli.AGENT_DIR = old
+
+
+# ---- command line ----
+
+import pytest
+from unittest import mock
+
+import superserve.cli as cli
+
+
+def _parsed(argv):
+    """What main() would run for argv, without running it."""
+    parser = cli.build_parser()
+    argv = list(argv)
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help", "--version")):
+        argv = ["chat"] + argv
+    args = parser.parse_args(argv)
+    return args.func.__name__, args
+
+
+def test_no_command_means_chat():
+    assert _parsed([])[0] == "cmd_chat"
+    name, args = _parsed(["-m", "qwen2.5-coder:7b", "-y"])
+    assert name == "cmd_chat" and args.model == "qwen2.5-coder:7b" and args.yes
+
+
+def test_chat_continue_and_resume():
+    assert _parsed(["chat", "-c"])[1].continue_
+    assert _parsed(["chat", "-r", "abc"])[1].resume == "abc"
+    with pytest.raises(SystemExit):
+        _parsed(["chat", "-c", "-r", "abc"])
+
+
+def test_ask_joins_words():
+    name, args = _parsed(["ask", "what", "is", "this"])
+    assert name == "cmd_ask" and args.prompt == ["what", "is", "this"]
+
+
+def test_grouped_commands():
+    assert _parsed(["models"])[0] == "cmd_models"
+    assert _parsed(["models", "pull", "x"])[0] == "cmd_models_pull"
+    assert _parsed(["models", "use", "x"])[0] == "cmd_models_use"
+    assert _parsed(["config", "set", "model", "x"])[0] == "cmd_config_set"
+    assert _parsed(["pi", "install"])[0] == "cmd_pi_install"
+    assert _parsed(["proxy", "stop"])[0] == "cmd_stop_proxy"
+
+
+def test_old_command_names_still_work():
+    for old, func in [("start", "cmd_start"), ("serve", "cmd_serve"), ("go", "cmd_go"),
+                      ("stop-proxy", "cmd_stop_proxy"), ("pi-install", "cmd_pi_install")]:
+        assert _parsed([old])[0] == func
+
+
+def test_main_help_lists_groups(capsys):
+    from rich.console import Console
+    import io
+    buf = io.StringIO()
+    with mock.patch("superserve.ui.console", Console(file=buf, width=100)):
+        assert cli.main(["--help"]) == 0
+    out = buf.getvalue()
+    for word in ("Chat", "Models", "models pull", "sessions", "chat -c"):
+        assert word in out
+    assert "stop-proxy" not in out  # old names are hidden
+
+
+def test_model_falls_back_to_config():
+    from superserve import config
+    config.set_value("model", "configured:1b")
+    assert cli._model(type("A", (), {"model": None})()) == "configured:1b"
+    assert cli._model(type("A", (), {"model": "flag:2b"})()) == "flag:2b"
+
+
+def test_models_use_saves_default():
+    from superserve import config
+    with mock.patch.object(cli, "is_ollama_running", lambda: False):
+        cli.cmd_models_use(type("A", (), {"name": "qwen2.5-coder:7b"})())
+    assert config.get("model") == "qwen2.5-coder:7b"

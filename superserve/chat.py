@@ -46,9 +46,10 @@ def build_system(home=None, cwd=None):
         "You are SuperServe, a helpful local AI coding assistant running entirely on "
         "this computer. You have tools to run shell commands and read/write files. "
         f"The user's home directory is \"{home}\" and the current working directory "
-        f"is \"{cwd}\". When a path does not start with / or ~, assume it is relative "
-        "to the working directory; if the user names a directory like 'Documents' "
-        f"without a path, it usually means \"{home}/Documents\". "
+        f"is \"{cwd}\". A file or folder name that does not start with / or ~ is "
+        "relative to the working directory: use it as given (for example "
+        "'demo.txt', not some other folder's demo.txt). Only a well-known home "
+        f"folder named on its own, like 'Documents' or 'Downloads', means \"{home}/<name>\". "
         "Use tools when the user asks you to inspect or modify code, files, or the "
         "system. To change part of an existing file, use the edit tool rather than "
         "rewriting the whole file with write. The user may decline a tool call; if "
@@ -353,26 +354,34 @@ def describe_call(name, args):
     return f"{name} {json.dumps(args)}"
 
 
-def make_confirm(auto_approve=False, input_fn=input, interactive=None):
+def _show_plain(name, args):
+    y, yr = _c(YELLOW + BOLD)
+    print(f"\n  {y}SuperServe wants to{yr} {describe_call(name, args)}")
+
+
+def make_confirm(auto_approve=False, input_fn=None, interactive=None, show_fn=None):
     """Build a confirm(name, args) -> bool callback for agent_turn.
 
     Read-only tools always run. Mutating tools (bash, write, edit) need a yes
     from the user, unless auto_approve is set or they answer 'a' (allow all for
-    the rest of this session). With no terminal to ask on, they are declined."""
+    the rest of this session). With no terminal to ask on, they are declined.
+    show_fn(name, args) displays the request; input_fn(prompt) reads the answer."""
     state = {"allow_all": auto_approve}
     if interactive is None:
         interactive = sys.stdin.isatty()
+    show_fn = show_fn or _show_plain
+    input_fn = input_fn or (lambda prompt="": input(
+        prompt or "  Allow? [y]es / [n]o / [a]lways this session: "))
 
     def confirm(name, args):
         if name not in tools.MUTATING_TOOLS or state["allow_all"]:
             return True
         if not interactive:
             return False
-        y, yr = _c(YELLOW + BOLD)
-        print(f"\n  {y}SuperServe wants to{yr} {describe_call(name, args)}")
+        show_fn(name, args)
         while True:
             try:
-                answer = input_fn("  Allow? [y]es / [n]o / [a]lways this session: ")
+                answer = input_fn("")
             except (EOFError, KeyboardInterrupt):
                 print()
                 return False
@@ -420,7 +429,7 @@ class _Renderer:
         if not self._status:
             return
         with self._lock:
-            if self._label is None:
+            if self._label != label:
                 self._since = time.monotonic()
             self._label = label
         if self._thread is None:
@@ -483,6 +492,19 @@ class _Renderer:
             self.at_line_start = True
             self.need_prefix = True
 
+    def flush(self):
+        with self._lock:
+            self._clear()
+
+    def tool_call(self, name, args):
+        self.line(f"  ⚙ {name} {json.dumps(args)}")
+
+    def tool_result(self, name, ok, output):
+        pass  # the plain renderer keeps output terse
+
+    def declined(self):
+        self.line("  ✗ declined")
+
     def end(self):
         with self._lock:
             self._clear()
@@ -519,7 +541,10 @@ def agent_turn(host, model, history, confirm=None, out=None):
 
         # Execute all tool calls found in this response, in order.
         for name, args, call_id in calls:
-            say(f"  ⚙ {name} {json.dumps(args)}")
+            if out:
+                out.tool_call(name, args)
+            else:
+                say(f"  ⚙ {name} {json.dumps(args)}")
             history.append(
                 {
                     "role": "assistant",
@@ -531,120 +556,261 @@ def agent_turn(host, model, history, confirm=None, out=None):
                 }
             )
             if confirm is None or confirm(name, args):
+                if out:
+                    out.wait(f"running {name}")
                 ok, output = tools.run_tool(name, args)
+                if out:
+                    out.tool_result(name, ok, output)
             else:
-                say("  ✗ declined")
+                if out:
+                    out.declined()
+                else:
+                    say("  ✗ declined")
                 output = DECLINED_MESSAGE
             history.append({"role": "tool", "tool_call_id": call_id, "content": output})
     return None  # hit the turn cap
 
 
-def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False):
-    """Run the interactive agent REPL."""
-    confirm = make_confirm(auto_approve)
-    history = []
-    effective_system = system if system is not None else build_system()
-    if effective_system:
-        history.append({"role": "system", "content": effective_system})
+def installed_models(host=DEFAULT_HOST):
+    """Model tags the Ollama server has downloaded ([] if unreachable)."""
+    try:
+        with urllib.request.urlopen(f"{host}/api/tags", timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+        return sorted(m.get("name", "") for m in data.get("models", []))
+    except Exception:
+        return []
 
-    print()
-    p, r = _c(GREEN + BOLD)
-    print(f"{p}SuperServe agent{r} — model: {model}  (type /help, /exit or Ctrl+D)")
-    if auto_approve:
-        y, yr = _c(YELLOW)
-        print(f"{y}auto-approve is on: commands and file changes run without asking{yr}")
-    print()
+
+class ChatSession:
+    """State for one interactive chat: model, history, approvals, and the
+    id it is saved under."""
+
+    def __init__(self, model, host=DEFAULT_HOST, auto_approve=False, system=None,
+                 confirm=None, cwd=None):
+        import os
+        self.model = model
+        self.host = host
+        self.cwd = cwd or os.getcwd()
+        self.system = system if system is not None else build_system(cwd=self.cwd)
+        self.confirm = confirm or make_confirm(auto_approve)
+        self.history = []
+        self.id = None
+        self.reset()
+
+    def reset(self):
+        from . import config
+        self.history[:] = [{"role": "system", "content": self.system}] if self.system else []
+        self.id = config.new_session_id()
+
+    def load(self, record):
+        """Continue a saved session (its system prompt is rebuilt for here)."""
+        self.reset()
+        self.history.extend(record.get("messages", []))
+        self.id = record["id"]
+
+    def save(self):
+        from . import config
+        try:
+            config.save_session(self.id, self.model, self.cwd, self.history)
+        except OSError:
+            pass  # saving is best-effort; never break the chat over it
+
+    @property
+    def auto_approve(self):
+        return bool(getattr(self.confirm, "state", {}).get("allow_all"))
+
+
+def _out(text=""):
+    """Print chat-command output (rich when available)."""
+    try:
+        from .ui import console
+        console.print(text)
+    except ImportError:
+        print(text)
+
+
+def _handle_slash(cmd, session):
+    """Handle a /command in the chat. Returns nothing; may exit."""
+    parts = cmd.split()
+    c, rest = parts[0].lower(), parts[1:]
+    if c in ("/exit", "/quit", "/bye"):
+        raise SystemExit(0)
+    if c == "/help":
+        try:
+            from . import ui
+            ui.print_help()
+        except ImportError:
+            print("  /help /model [name] /auto /clear /sessions /resume <id> /exit")
+        return
+    if c == "/clear":
+        session.save()
+        session.reset()
+        _out("  [dim]started a fresh conversation[/]")
+        return
+    if c == "/model":
+        if not rest:
+            models = installed_models(session.host)
+            _out(f"  model: [bold]{session.model}[/]")
+            if models:
+                _out("  [dim]installed:[/] " + ", ".join(models))
+                _out("  [dim]switch with /model <name>[/]")
+            return
+        name = rest[0]
+        models = installed_models(session.host)
+        if models and name not in models:
+            matches = [m for m in models if m.startswith(name)]
+            if len(matches) == 1:
+                name = matches[0]
+            else:
+                _out(f"  [red]{name} is not downloaded.[/] Installed: {', '.join(models)}")
+                _out(f"  [dim]download it with: superserve models pull {name}[/]")
+                return
+        session.model = name
+        _out(f"  switched to [bold]{name}[/] for this chat "
+             f"[dim](make it the default with: superserve models use {name})[/]")
+        return
+    if c == "/auto":
+        state = getattr(session.confirm, "state", None)
+        if state is None:
+            _out("  auto-approve is not available here")
+            return
+        state["allow_all"] = not state["allow_all"]
+        if state["allow_all"]:
+            _out("  [yellow]auto-approve on:[/] commands and file changes run without asking")
+        else:
+            _out("  auto-approve off: you will be asked before commands and file changes")
+        return
+    if c == "/sessions":
+        from . import config
+        found = config.list_sessions(limit=15)
+        if not found:
+            _out("  [dim]no saved conversations yet[/]")
+            return
+        try:
+            from . import ui
+            ui.console.print(ui.sessions_table(found, session.cwd))
+        except ImportError:
+            for r in found:
+                print(f"  {r['id']}  {r.get('title', '')}")
+        _out("  [dim]continue one with /resume <id>[/]")
+        return
+    if c == "/resume":
+        from . import config
+        if not rest:
+            _out("  usage: /resume <id>   (see /sessions)")
+            return
+        try:
+            record = config.load_session(rest[0])
+        except KeyError as e:
+            from rich.markup import escape
+            _out(f"  [red]{escape(e.args[0])}[/]")
+            return
+        session.save()
+        session.load(record)
+        turns = sum(1 for m in record.get("messages", []) if m.get("role") == "user")
+        _out(f"  resumed [bold]{record.get('title', '')}[/] [dim]({turns} messages)[/]")
+        return
+    _out(f"  unknown command {cmd!r} [dim](try /help)[/]")
+
+
+def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=None):
+    """Run the interactive chat in the terminal (rich + prompt_toolkit)."""
+    from . import config, ui
+
+    session = ChatSession(
+        model, host, system=system,
+        confirm=make_confirm(auto_approve, input_fn=lambda _p="": ui.ask_permission(),
+                             show_fn=ui.show_tool_request),
+    )
+    if resume:
+        session.load(resume)
+
+    def toolbar():
+        approve = ("<style fg='ansiyellow'>auto-approve on</style>" if session.auto_approve
+                   else "asks before changes")
+        from prompt_toolkit.formatted_text import HTML
+        from html import escape
+        return HTML(f" <b>{escape(session.model)}</b> · {escape(ui.short_path(session.cwd))}"
+                    f" · {approve} · Alt+Enter new line · /help ")
+
+    prompt = ui.make_prompt(config.history_path(), toolbar)
+    ui.welcome(session.model, session.cwd, auto_approve, resumed=resume)
 
     while True:
         try:
-            cy, cyr = _c(CYAN)
-            prompt_text = input(f"{cy}You{cyr} › ")
+            text = prompt.prompt(ui.PROMPT_MESSAGE)
         except EOFError:
-            print()
-            g, gr = _c(GREEN)
-            print(f"{g}bye{gr}")
-            return
+            break
         except KeyboardInterrupt:
-            print()
+            ui.console.print("  [dim](Ctrl+D or /exit to quit)[/]")
             continue
 
-        prompt_text = prompt_text.strip()
-        if not prompt_text:
+        text = text.strip()
+        if not text:
             continue
-        if prompt_text.startswith("/"):
-            _handle_slash(prompt_text, history, model, confirm)
+        if text.startswith("/"):
+            try:
+                _handle_slash(text, session)
+            except SystemExit:
+                break
             continue
 
-        before = len(history)
-        history.append({"role": "user", "content": prompt_text})
-        g, gr = _c(GREEN)
-        out = _Renderer(prefix=f"{g}SuperServe{gr} › ")
+        before = len(session.history)
+        session.history.append({"role": "user", "content": text})
+        out = ui.RichRenderer()
         try:
-            reply = agent_turn(host, model, history, confirm, out)
+            with ui.safe_interrupts():
+                reply = agent_turn(session.host, session.model, session.history,
+                                   session.confirm, out)
+                out.end()
             if reply is None:
-                out.line("  (Hit the agent turn limit; let me continue if you like.)")
+                ui.console.print("  [yellow]Hit the limit of tool steps for one message; "
+                                 "say \"continue\" to keep going.[/]")
         except KeyboardInterrupt:
-            out.line("  (stopped)")
-            del history[before:]  # forget the interrupted exchange
+            out.end()  # Ctrl+C is back to normal here; end() just tidies up
+            ui.console.print("  [dim]⏹ stopped[/]")
+            del session.history[before:]  # forget the interrupted exchange
         except RuntimeError as e:
-            out.line(f"  ⚠  {e}")
-            del history[before:]  # drop the user message so they can retry
-        out.end()
-        print()
+            out.end()
+            from rich.markup import escape
+            ui.console.print(f"  [red]⚠ {escape(str(e))}[/]")
+            del session.history[before:]  # drop the message so it can be retried
+        session.save()
+        ui.console.print()
 
-
-def _handle_slash(cmd, history, model, confirm=None):
-    """Handle a /command in the agent REPL."""
-    c = cmd.split()[0].lower()
-    if c in ("/exit", "/quit", "/bye"):
-        g, gr = _c(GREEN)
-        print(f"{g}bye{gr}")
-        sys.exit(0)
-    if c == "/help":
-        print(
-            "  /help            show this help\n"
-            "  /clear           clear the conversation\n"
-            "  /model           show current model\n"
-            "  /auto            toggle asking before commands and file changes\n"
-            "  /exit, /quit     leave the chat\n"
-            "  Ctrl+C while SuperServe is answering stops the reply\n"
-        )
-        return
-    if c == "/clear":
-        keep = history[:1] if history and history[0].get("role") == "system" else []
-        history.clear()
-        history.extend(keep)
-        print("  conversation cleared")
-        return
-    if c == "/model":
-        print(f"  model: {model}")
-        return
-    if c == "/auto":
-        if confirm is None or not hasattr(confirm, "state"):
-            print("  auto-approve is not available here")
-            return
-        confirm.state["allow_all"] = not confirm.state["allow_all"]
-        if confirm.state["allow_all"]:
-            print("  auto-approve on: commands and file changes run without asking")
-        else:
-            print("  auto-approve off: you will be asked before commands and file changes")
-        return
-    print(f"  unknown command {cmd!r} (try /help)")
+    session.save()
+    ui.console.print(f"[dim]bye · this chat is saved as {session.id}, "
+                     f"continue it with: superserve chat -c[/]")
 
 
 def ask_once(model, prompt, host=DEFAULT_HOST, system=None, auto_approve=False):
-    """One-shot query with tools enabled: print the final answer to stdout.
+    """One-shot query with tools enabled; the answer goes to stdout.
 
-    Without a terminal (piped input) and without auto_approve, mutating tools
-    are declined rather than run unattended."""
+    On a terminal the answer is rendered as markdown; when piped it is plain
+    text. Without a terminal to ask on and without auto_approve, commands and
+    file changes are declined rather than run unattended. Returns the reply."""
     history = []
     effective_system = system if system is not None else build_system()
     if effective_system:
         history.append({"role": "system", "content": effective_system})
     history.append({"role": "user", "content": prompt})
-    out = _Renderer()
-    agent_turn(host, model, history, make_confirm(auto_approve), out)
-    out.end()
+    import contextlib
+    guard = contextlib.nullcontext()
+    if sys.stdout.isatty():
+        from . import ui
+        out = ui.RichRenderer()
+        confirm = make_confirm(auto_approve, input_fn=lambda _p="": ui.ask_permission(),
+                               show_fn=ui.show_tool_request)
+        guard = ui.safe_interrupts()
+    else:
+        out = _Renderer()
+        confirm = make_confirm(auto_approve)
+    try:
+        with guard:
+            reply = agent_turn(host, model, history, confirm, out)
+    finally:
+        out.end()
+    return reply
 
 
 if __name__ == "__main__":

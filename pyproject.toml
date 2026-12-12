@@ -9,6 +9,10 @@ description = "Local zero-cost AI coding assistant (Qwen2.5-Coder via Ollama, wi
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
+dependencies = [
+    "rich>=13",
+    "prompt_toolkit>=3.0",
+]
 
 [project.scripts]
 superserve = "superserve.cli:main"
