@@ -65,6 +65,25 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "edit",
+            "description": "Edit a file by replacing one exact snippet of text with new text. "
+                           "old_text must appear exactly once in the file; include enough "
+                           "surrounding lines to make it unique. Prefer this over write "
+                           "when changing part of an existing file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_text": {"type": "string", "description": "exact text to replace"},
+                    "new_text": {"type": "string", "description": "replacement text"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ls",
             "description": "List directory contents.",
             "parameters": {
@@ -75,6 +94,11 @@ TOOL_DEFINITIONS = [
         },
     },
 ]
+
+
+# Tools that change the system or files. The agent asks before running these
+# unless the user opted into auto-approval.
+MUTATING_TOOLS = frozenset({"bash", "write", "edit"})
 
 
 def get_tool_definitions():
@@ -91,6 +115,8 @@ def run_tool(name, arguments):
             return True, _read(arguments)
         if name == "write":
             return True, _write(arguments)
+        if name == "edit":
+            return True, _edit(arguments)
         if name == "ls":
             return True, _ls(arguments)
         return False, f"Unknown tool: {name}"
@@ -130,14 +156,14 @@ def _read(args):
         data = p.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return f"Error reading {path}: {e}"
-    if limit and isinstance(limit, int) and limit > 0:
+    if isinstance(limit, int) and limit != 0:
         lines = data.splitlines()
-        data = "\n".join(lines[:limit]) + (f"\n...(truncated, {len(lines)-limit} more lines)" if len(lines) > limit else "")
-        full = f"{path} ({len(data)} chars):\n{data}"
-        return full
-    elif limit and isinstance(limit, int) and limit < 0:
-        lines = data.splitlines()
-        data = "\n".join(lines[limit:])
+        if limit > 0:
+            data = "\n".join(lines[:limit])
+            if len(lines) > limit:
+                data += f"\n...(truncated, {len(lines) - limit} more lines)"
+        else:
+            data = "\n".join(lines[limit:])
     return f"{path}:\n{data}"
 
 
@@ -151,6 +177,33 @@ def _write(args):
     except OSError as e:
         return f"Error writing {path}: {e}"
     return f"Wrote {len(content)} chars to {path}"
+
+
+def _edit(args):
+    path = os.path.expanduser(args.get("path", ""))
+    old = args.get("old_text", "")
+    new = args.get("new_text", "")
+    p = Path(path)
+    if not p.is_file():
+        return f"Error: no such file: {path}"
+    if not old:
+        return "Error: old_text is empty. Use write to create a file."
+    try:
+        data = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return f"Error reading {path}: {e}"
+    count = data.count(old)
+    if count == 0:
+        return (f"Error: old_text not found in {path}. Read the file and copy the "
+                "text exactly, including whitespace.")
+    if count > 1:
+        return (f"Error: old_text appears {count} times in {path}. Include more "
+                "surrounding lines so it matches exactly once.")
+    try:
+        p.write_text(data.replace(old, new, 1), encoding="utf-8")
+    except OSError as e:
+        return f"Error writing {path}: {e}"
+    return f"Edited {path}: replaced {len(old)} chars with {len(new)} chars"
 
 
 def _ls(args):

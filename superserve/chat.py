@@ -7,9 +7,10 @@ results back, and streams the final answer.
 """
 
 import json
-import subprocess
 import sys
+import urllib.error
 import urllib.request
+import uuid
 
 from . import tools
 
@@ -46,8 +47,11 @@ def build_system(home=None, cwd=None):
         "to the working directory; if the user names a directory like 'Documents' "
         f"without a path, it usually means \"{home}/Documents\". "
         "Use tools when the user asks you to inspect or modify code, files, or the "
-        "system. For ordinary questions, answer directly in text. After using a tool, "
-        "briefly summarize what you did. Keep responses concise."
+        "system. To change part of an existing file, use the edit tool rather than "
+        "rewriting the whole file with write. The user may decline a tool call; if "
+        "so, do not retry it, and ask what they would prefer instead. For ordinary "
+        "questions, answer directly in text. After using a tool, briefly summarize "
+        "what you did. Keep responses concise."
     )
 
 # Reuse the proxy's detection of inline JSON tool calls, which Ollama sometimes
@@ -115,7 +119,7 @@ def _extract_tool_calls(response):
                 args = json.loads(args)
             except Exception:
                 args = {"_raw": args}
-        id_ = tc.get("id") or f"call_{abs(hash(fn))}"
+        id_ = tc.get("id") or _new_call_id()
         result.append((fn, args, id_))
 
     # Inline JSON in content (Ollama quirk) — only if we found no structured calls.
@@ -127,7 +131,7 @@ def _extract_tool_calls(response):
             message["content"] = None
             tcs = []
             for i, (name, args_json) in enumerate(calls):
-                id_ = f"call_{abs(hash(name[:10]))}"
+                id_ = _new_call_id()
                 try:
                     args = json.loads(args_json)
                 except Exception:
@@ -140,6 +144,11 @@ def _extract_tool_calls(response):
             message["tool_calls"] = tcs
 
     return result
+
+
+def _new_call_id():
+    """Unique id for a tool call the model did not give one."""
+    return f"call_{uuid.uuid4().hex[:12]}"
 
 
 def _all_inline_tool_calls(text):
@@ -216,11 +225,72 @@ def _stream_render(host, model, messages):
     return "".join(parts)
 
 
-def agent_turn(host, model, history):
+DECLINED_MESSAGE = "The user declined to run this tool call. Do not retry it."
+
+
+def describe_call(name, args):
+    """Human-readable summary of a tool call, for the confirmation prompt."""
+    def clip(text, n=400):
+        text = str(text)
+        return text if len(text) <= n else text[:n] + f"... ({len(text) - n} more chars)"
+
+    if name == "bash":
+        return f"run command:\n    {clip(args.get('command', ''))}"
+    if name == "write":
+        content = str(args.get("content", ""))
+        return (f"write {len(content)} chars to {args.get('path', '')}\n"
+                + "\n".join("    " + l for l in clip(content).splitlines()))
+    if name == "edit":
+        old = "\n".join("    - " + l for l in clip(args.get("old_text", "")).splitlines())
+        new = "\n".join("    + " + l for l in clip(args.get("new_text", "")).splitlines())
+        return f"edit {args.get('path', '')}\n{old}\n{new}"
+    return f"{name} {json.dumps(args)}"
+
+
+def make_confirm(auto_approve=False, input_fn=input, interactive=None):
+    """Build a confirm(name, args) -> bool callback for agent_turn.
+
+    Read-only tools always run. Mutating tools (bash, write, edit) need a yes
+    from the user, unless auto_approve is set or they answer 'a' (allow all for
+    the rest of this session). With no terminal to ask on, they are declined."""
+    state = {"allow_all": auto_approve}
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+
+    def confirm(name, args):
+        if name not in tools.MUTATING_TOOLS or state["allow_all"]:
+            return True
+        if not interactive:
+            return False
+        y, yr = _c(YELLOW + BOLD)
+        print(f"\n  {y}SuperServe wants to{yr} {describe_call(name, args)}")
+        while True:
+            try:
+                answer = input_fn("  Allow? [y]es / [n]o / [a]lways this session: ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return False
+            answer = answer.strip().lower()
+            if answer in ("y", "yes"):
+                return True
+            if answer in ("", "n", "no"):
+                return False
+            if answer in ("a", "always"):
+                state["allow_all"] = True
+                return True
+
+    confirm.state = state
+    return confirm
+
+
+def agent_turn(host, model, history, confirm=None):
     """Run one full agent cycle: model -> (tool loop) -> final text.
 
     Appends assistant tool-call + tool-result message pairs to `history`, then
-    returns the final assistant text (or None if capping out)."""
+    returns the final assistant text (or None if capping out). `confirm` is
+    called as confirm(name, args) before each tool runs; if it returns False
+    the tool is skipped and the model is told the user declined. With no
+    confirm callback every tool runs."""
     messages = history
     for _ in range(MAX_AGENT_TURNS):
         response = _post(f"{host}/v1/chat/completions", _make_request(model, messages, True))
@@ -244,13 +314,18 @@ def agent_turn(host, model, history):
                     ],
                 }
             )
-            ok, output = tools.run_tool(name, args)
+            if confirm is None or confirm(name, args):
+                ok, output = tools.run_tool(name, args)
+            else:
+                print("  ✗ declined", flush=True)
+                output = DECLINED_MESSAGE
             history.append({"role": "tool", "tool_call_id": call_id, "content": output})
     return None  # hit the turn cap
 
 
-def chat_loop(model, host=DEFAULT_HOST, system=None):
+def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False):
     """Run the interactive agent REPL."""
+    confirm = make_confirm(auto_approve)
     history = []
     effective_system = system if system is not None else build_system()
     if effective_system:
@@ -259,6 +334,9 @@ def chat_loop(model, host=DEFAULT_HOST, system=None):
     print()
     p, r = _c(GREEN + BOLD)
     print(f"{p}SuperServe agent{r} — model: {model}  (type /help, /exit or Ctrl+D)")
+    if auto_approve:
+        y, yr = _c(YELLOW)
+        print(f"{y}auto-approve is on: commands and file changes run without asking{yr}")
     print()
 
     while True:
@@ -278,14 +356,14 @@ def chat_loop(model, host=DEFAULT_HOST, system=None):
         if not prompt_text:
             continue
         if prompt_text.startswith("/"):
-            _handle_slash(prompt_text, history, model)
+            _handle_slash(prompt_text, history, model, confirm)
             continue
 
         history.append({"role": "user", "content": prompt_text})
         g, gr = _c(GREEN)
         print(f"{g}SuperServe{gr} › ", end="", flush=True)
         try:
-            reply = agent_turn(host, model, history)
+            reply = agent_turn(host, model, history, confirm)
             if reply:
                 print(reply, flush=True)
             else:
@@ -296,7 +374,7 @@ def chat_loop(model, host=DEFAULT_HOST, system=None):
         print()
 
 
-def _handle_slash(cmd, history, model):
+def _handle_slash(cmd, history, model, confirm=None):
     """Handle a /command in the agent REPL."""
     c = cmd.split()[0].lower()
     if c in ("/exit", "/quit", "/bye"):
@@ -308,6 +386,7 @@ def _handle_slash(cmd, history, model):
             "  /help            show this help\n"
             "  /clear           clear the conversation\n"
             "  /model           show current model\n"
+            "  /auto            toggle asking before commands and file changes\n"
             "  /exit, /quit     leave the chat\n"
         )
         return
@@ -320,17 +399,30 @@ def _handle_slash(cmd, history, model):
     if c == "/model":
         print(f"  model: {model}")
         return
+    if c == "/auto":
+        if confirm is None or not hasattr(confirm, "state"):
+            print("  auto-approve is not available here")
+            return
+        confirm.state["allow_all"] = not confirm.state["allow_all"]
+        if confirm.state["allow_all"]:
+            print("  auto-approve on: commands and file changes run without asking")
+        else:
+            print("  auto-approve off: you will be asked before commands and file changes")
+        return
     print(f"  unknown command {cmd!r} (try /help)")
 
 
-def ask_once(model, prompt, host=DEFAULT_HOST, system=None):
-    """One-shot query with tools enabled: print the final answer to stdout."""
+def ask_once(model, prompt, host=DEFAULT_HOST, system=None, auto_approve=False):
+    """One-shot query with tools enabled: print the final answer to stdout.
+
+    Without a terminal (piped input) and without auto_approve, mutating tools
+    are declined rather than run unattended."""
     history = []
     effective_system = system if system is not None else build_system()
     if effective_system:
         history.append({"role": "system", "content": effective_system})
     history.append({"role": "user", "content": prompt})
-    reply = agent_turn(host, model, history)
+    reply = agent_turn(host, model, history, make_confirm(auto_approve))
     print(reply or "")
 
 

@@ -75,13 +75,33 @@ superserve doctor         Check the whole setup
 ### Standalone use (no pi)
 
 `superserve chat` is a **full coding agent**, not just a chat. It talks to the
-local model with a tool set — `bash`, `read`, `write`, `ls` — so it can run
-commands, browse and edit the filesystem, and answer in text, exactly like pi
-but without pi involved. It keeps conversation memory and slash commands:
+local model with a tool set — `bash`, `read`, `write`, `edit`, `ls` — so it can
+run commands, browse and edit the filesystem, and answer in text, exactly like
+pi but without pi involved. `edit` replaces one exact snippet in a file, so the
+model can change a few lines without rewriting (and possibly mangling) the
+whole file. It keeps conversation memory and slash commands:
 
 ```
-/help    /clear    /model    /exit (or Ctrl+D)
+/help    /clear    /model    /auto    /exit (or Ctrl+D)
 ```
+
+**SuperServe asks before it changes anything.** Before running a `bash`
+command, writing a file or editing one, it shows you what it wants to do and
+waits for an answer:
+
+```
+  SuperServe wants to edit demo.txt
+    - beta
+    + BETA
+  Allow? [y]es / [n]o / [a]lways this session:
+```
+
+Pressing Enter means no. `a` allows everything for the rest of the session, and
+`/auto` turns asking off and on. Pass `-y`/`--yes` to `chat`, `ask` or `go` to
+skip the questions entirely. If there is no terminal to ask on (for example
+`superserve ask ... < /dev/null` in a script) and `--yes` is not given,
+commands and file changes are declined rather than run unattended. `read` and
+`ls` never ask.
 
 For something non-interactive, `superserve ask "..."` runs one agentic turn and
 prints the answer:

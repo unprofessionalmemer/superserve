@@ -101,20 +101,13 @@ def cmd_doctor(args):
 
 
 def is_ollama_running(silent=False):
-    """Determine whether the local Ollama server is up."""
-    if not cmd_instance_has_ollama():
+    """Determine whether the local Ollama server is up by asking it directly."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"{OLLAMA_ENDPOINT}/api/tags", timeout=3) as resp:
+            return resp.status == 200
+    except Exception:
         return False
-    if silent:
-        import subprocess as _sp
-        try:
-            _sp.run([_ollama_bin(), "list"], capture_output=True, text=True,
-                    env={**os.environ, "OLLAMA_HOST": OLLAMA_ENDPOINT}, timeout=8)
-            return True
-        except Exception:
-            return False
-    # `ollama list` hits the local server and fails if it's down.
-    result = _run(["ollama", "list"], capture=True, check=False)
-    return result.returncode == 0
 
 
 def list_models():
@@ -394,7 +387,7 @@ def cmd_chat(args):
         sys.exit(1)
     from .chat import chat_loop
     try:
-        chat_loop(model)
+        chat_loop(model, auto_approve=getattr(args, "yes", False))
     except KeyboardInterrupt:
         print("\nbye")
 
@@ -410,7 +403,7 @@ def cmd_ask(args):
         sys.exit(1)
     from .chat import ask_once
     try:
-        ask_once(model, args.prompt)
+        ask_once(model, args.prompt, auto_approve=getattr(args, "yes", False))
     except RuntimeError as e:
         print(f"  ⚠  {e}")
         sys.exit(1)
@@ -498,15 +491,21 @@ def main(argv=None):
 
     p_go = sub.add_parser("go", help="Start everything and begin a chat.")
     p_go.add_argument("--model", default=DEFAULT_MODEL)
+    p_go.add_argument("-y", "--yes", action="store_true",
+                      help="Run commands and file changes without asking first.")
     p_go.set_defaults(func=cmd_go)
 
     p_ask = sub.add_parser("ask", help="One-shot standalone query (no pi).")
     p_ask.add_argument("--model", default=DEFAULT_MODEL)
+    p_ask.add_argument("-y", "--yes", action="store_true",
+                      help="Run commands and file changes without asking first.")
     p_ask.add_argument("prompt", nargs="?", default=None)
     p_ask.set_defaults(func=cmd_ask)
 
     p_chat = sub.add_parser("chat", help="Interactive chat (no pi required).")
     p_chat.add_argument("--model", default=DEFAULT_MODEL)
+    p_chat.add_argument("-y", "--yes", action="store_true",
+                      help="Run commands and file changes without asking first.")
     p_chat.set_defaults(func=cmd_chat)
 
     args = parser.parse_args(argv)
