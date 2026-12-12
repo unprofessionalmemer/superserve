@@ -49,7 +49,8 @@ command's options.
 
 ```text
 Chat
-  superserve                 chat with the agent in this folder
+  superserve                 chat with the agent in this folder (full screen)
+  superserve --inline        the same chat, scrolling in the terminal instead
   superserve chat -c         continue the last chat in this folder
   superserve chat -r <id>    resume a saved chat (see `sessions`)
   superserve ask "<q>"       one question, answer printed
@@ -76,7 +77,8 @@ Setup & pi
 ```
 
 `chat` and `ask` take `-m/--model <name>` to use another model for one run and
-`-y/--yes` to skip approval questions. These work on plain `superserve` too:
+`-y/--yes` to skip approval questions; `chat` also takes `--inline` /
+`--fullscreen`. These work on plain `superserve` too:
 `superserve -m qwen2.5-coder:7b`.
 
 The older command names (`start`, `stop`, `serve`, `stop-proxy`, `go`, `pull`,
@@ -84,7 +86,53 @@ The older command names (`start`, `stop`, `serve`, `stop-proxy`, `go`, `pull`,
 
 ## The chat
 
-The chat is a **full coding agent**, not just a chat. It talks to the local
+`superserve` opens the chat **full screen**:
+
+```
+ ✦ SuperServe   qwen2.5-coder:14b   ~/projects/app
+┌───────────────────────────────────────────────┬──────────────────────────────┐
+│ › why does the login test fail?               │ MODEL                        │
+│ ⏺ bash  pytest tests/test_login.py            │ runs on  ████████░░░░        │
+│   ⎿ 1 failed, 4 passed  … +38 lines           │          GPU 61% · CPU 39%   │
+│ The test expects a 302 but the view now…      │ memory   9.3 GB (5.6 on GPU) │
+│                                               │ window   4,096 tokens        │
+│                                               │ SPEED    8.8 tok/s · 1st 0.3s│
+│                                               │ CONTEXT  ▰▰▱▱▱▱ 22%          │
+│                                               │ SESSION · ACTIVITY · FILES   │
+├───────────────────────────────────────────────┴──────────────────────────────┤
+│ ▏message…                                                                    │
+└ ⠹ writing · 8.7 tok/s · 120 tokens           context ▰▰▱▱ 22%   Esc stop ────┘
+```
+
+The **side panel** (Ctrl+B to show or hide; hidden at first on narrow
+terminals) shows:
+
+- **Model:** size and quantization, how it is split between **GPU and CPU**,
+  memory use, its context window, and when Ollama will unload it.
+- **Speed:** the last reply's total time, time to first token, writing speed
+  (tokens/s), reading speed, tokens written, and how long the model took to load.
+- **Context:** how much of the model's context window the conversation uses.
+  It turns yellow at 75%, and red when the oldest messages no longer fit and
+  are being cut off.
+- **Session:** id, start time, message count, approval mode.
+- **Activity and files:** every tool call with ✓ / ✗ / ⊘ (declined), and the
+  files the agent read or changed.
+
+The bottom bar shows what is happening right now (`loading the model`,
+`thinking`, `writing · 8.7 tok/s`, `waiting for your answer`) and the context
+meter. Keys: **Enter** send · **Alt+Enter / Ctrl+J** new line · **↑ / ↓**
+earlier messages · **Esc** (or Ctrl+C) stop the reply · **Ctrl+T** toggle
+auto-approve · **Ctrl+L** new chat · **Ctrl+Q** quit.
+
+`superserve --inline` (or `superserve config set interface inline`) gives the
+chat that scrolls in the terminal instead, which suits SSH sessions and small
+windows. It shows the same numbers in a line under each reply:
+
+```
+  ⏱ 2.8s · 8.4 tok/s · 21 tokens · context ▰▱▱▱▱▱▱▱ 16% 664/4.1k
+```
+
+Both chats work the same way otherwise. The chat is a **full coding agent**, not just a chat. It talks to the local
 model with a tool set — `bash`, `read`, `write`, `edit`, `ls` — so it can run
 commands, browse and edit files, and answer in text, like pi but without pi
 involved. `edit` replaces one exact snippet in a file, so the model can change a
@@ -92,9 +140,9 @@ few lines without rewriting (and possibly mangling) the whole file.
 
 - **Answers are rendered markdown**, streamed as the model writes them: headings,
   lists and syntax-highlighted code instead of raw `**` and backticks.
-- **Keys:** Enter sends · **Alt+Enter** adds a new line · **↑ / ↓** go through
-  earlier messages (kept between chats) · **Ctrl+C** stops the current reply ·
-  **Ctrl+D** quits.
+- **Keys (inline chat):** Enter sends · **Alt+Enter** adds a new line ·
+  **↑ / ↓** go through earlier messages (kept between chats, and shared with
+  the full-screen chat) · **Ctrl+C** stops the current reply · **Ctrl+D** quits.
 - **Commands:** `/help`, `/model [name]` (show or switch the model for this
   chat), `/auto` (toggle approvals), `/clear` (fresh conversation),
   `/sessions`, `/resume <id>`, `/exit`. Press Tab after `/` to complete.
@@ -145,6 +193,7 @@ declined rather than run unattended.
 |----------------|---------------------|------------------------------------------------|
 | `model`        | `qwen2.5-coder:14b` | model for chat and ask (`superserve models use`) |
 | `auto_approve` | `false`             | run commands and file changes without asking   |
+| `interface`    | `fullscreen`        | `fullscreen`, or `inline` to scroll in the terminal |
 
 ## Where Ollama lives
 
@@ -231,7 +280,8 @@ python3 -m venv .venv && .venv/bin/pip install -e . pytest
 .venv/bin/python -m pytest tests/
 ```
 
-The terminal UI uses [rich](https://github.com/Textualize/rich) and
+The full-screen chat uses [Textual](https://github.com/Textualize/textual); the
+inline chat and other output use [rich](https://github.com/Textualize/rich) and
 [prompt_toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit).
 `bin/superserve` runs itself with `.venv`'s Python when that exists, so the
 `superserve` command on your `PATH` always has them.

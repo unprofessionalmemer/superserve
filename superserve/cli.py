@@ -218,12 +218,36 @@ def cmd_chat(args):
     if resume and not getattr(args, "model", None):
         model = resume.get("model") or model
     ensure_server(model)
-    from .chat import chat_loop
     auto = getattr(args, "yes", False) or bool(config.get("auto_approve"))
+    if _use_fullscreen(args):
+        from . import tui
+        session_id = tui.run(model, auto_approve=auto, resume=resume)
+        _ui().console.print(f"[dim]this chat is saved as {session_id}, "
+                            f"continue it with: superserve chat -c[/]")
+        return
+    from .chat import chat_loop
     try:
         chat_loop(model, auto_approve=auto, resume=resume)
     except KeyboardInterrupt:
         print()
+
+
+def _use_fullscreen(args):
+    """Full screen unless asked for inline (flag or setting), or the terminal
+    can't host it, or Textual isn't installed."""
+    if getattr(args, "inline", False):
+        return False
+    if not getattr(args, "fullscreen", False) and config.get("interface") == "inline":
+        return False
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        import textual  # noqa: F401
+    except ImportError:
+        _ui().console.print("[yellow]The full-screen chat needs the 'textual' package "
+                            "(run ./install.sh); using the inline chat.[/]")
+        return False
+    return True
 
 
 def cmd_ask(args):
@@ -684,6 +708,11 @@ def build_parser():
     g.add_argument("-c", "--continue", dest="continue_", action="store_true",
                    help="continue the most recent chat in this folder")
     g.add_argument("-r", "--resume", metavar="ID", help="resume a saved chat (see `sessions`)")
+    look = p.add_mutually_exclusive_group()
+    look.add_argument("--inline", action="store_true",
+                      help="chat scrolling in the terminal instead of full screen")
+    look.add_argument("--fullscreen", action="store_true",
+                      help="full-screen chat (the default unless the interface setting is inline)")
 
     p = add("ask", cmd_ask, "Ask one question and print the answer.",
             epilog='Input piped in is added to the question: cat app.py | superserve ask "explain this"')
@@ -740,6 +769,8 @@ def build_parser():
     add("install", cmd_install)
     p = add("go", cmd_go)
     _chat_options(p)
+    p.add_argument("--inline", action="store_true")
+    p.add_argument("--fullscreen", action="store_true")
     p = add("pull", cmd_pull)
     p.add_argument("--model", "-m", default=None)
     p = add("pi-install", cmd_pi_install)

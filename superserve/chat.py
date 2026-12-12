@@ -73,6 +73,8 @@ def _c(*codes):
 def _make_request(model, messages, tools_enabled, stream=True):
     """Build the request payload sent to Ollama's OpenAI-compatible API."""
     payload = {"model": model, "messages": messages, "stream": stream}
+    if stream:
+        payload["stream_options"] = {"include_usage": True}  # token counts + timings
     if tools_enabled:
         payload["tools"] = tools.get_tool_definitions()
     return payload
@@ -195,38 +197,111 @@ class _ContentStreamer:
         self.held, self.mode = "", "live"
 
 
-def _stream_chat(url, payload, on_text=None, on_hold=None):
+class Cancel:
+    """Lets another thread stop a reply in progress (the full-screen app runs
+    the agent in a worker thread). trigger() also shuts the connection, so a
+    reply stops even while the model is still loading or thinking."""
+
+    def __init__(self):
+        import threading
+        self.event = threading.Event()
+        self._resp = None
+
+    def is_set(self):
+        return self.event.is_set()
+
+    def attach(self, resp):
+        self._resp = resp
+
+    def trigger(self):
+        import socket
+        self.event.set()
+        resp = self._resp
+        try:
+            sock = resp.fp.raw._sock  # the HTTP response's socket
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+
+    def check(self):
+        if self.event.is_set():
+            raise KeyboardInterrupt
+
+
+def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, cancel=None):
     """Send a streaming chat request; return a non-streaming-shaped response.
 
     Text is passed to on_text as it arrives (held back where it may be an
     inline tool call). Structured tool-call deltas are reassembled by index.
     The returned dict has the same shape as a "stream": false response, with
     any inline tool calls already moved into message.tool_calls."""
+    import time as _time
     streamer = _ContentStreamer(on_text, on_hold) if on_text else None
     content = []
     calls = {}
-    with _open(url, payload) as resp:
-        for event in _sse_events(resp):
-            choices = event.get("choices") or [{}]
-            delta = choices[0].get("delta") or {}
-            frag = delta.get("content")
-            if frag:
-                content.append(frag)
-                if streamer:
-                    streamer.feed(frag)
-            if delta.get("tool_calls") and on_hold:
-                on_hold()
-            for tc in delta.get("tool_calls") or []:
-                slot = calls.setdefault(tc.get("index", len(calls)),
-                                        {"id": None, "name": "", "arguments": ""})
-                slot["id"] = tc.get("id") or slot["id"]
-                fn = tc.get("function") or {}
-                slot["name"] += fn.get("name") or ""
-                args = fn.get("arguments")
-                if isinstance(args, (dict, list)):
-                    args = json.dumps(args)
-                slot["arguments"] += args or ""
+    stats = {"started": _time.monotonic(), "first": None, "chunks": 0,
+             "usage": None, "timings": None}
+    if cancel:
+        cancel.check()
+    try:
+        resp_cm = _open(url, payload)
+    except RuntimeError:
+        if cancel and cancel.is_set():
+            raise KeyboardInterrupt
+        raise
+    with resp_cm as resp:
+        if cancel:
+            cancel.attach(resp)
+        try:
+            for event in _sse_events(resp):
+                if cancel:
+                    cancel.check()
+                if event.get("usage"):
+                    stats["usage"] = event["usage"]
+                    stats["timings"] = event.get("timings")
+                choices = event.get("choices") or [{}]
+                delta = choices[0].get("delta") or {}
+                if delta.get("content") or delta.get("tool_calls"):
+                    now = _time.monotonic()
+                    if stats["first"] is None:
+                        stats["first"] = now
+                    stats["chunks"] += 1
+                    if on_progress:
+                        on_progress(stats["chunks"], now - stats["first"])
+                _consume_delta(delta, content, calls, streamer, on_hold)
+        except (OSError, ValueError):
+            if cancel and cancel.is_set():
+                raise KeyboardInterrupt
+            raise
+    stats["ended"] = _time.monotonic()
+    if cancel:
+        cancel.check()
+    return _finish_response(content, calls, streamer, stats)
 
+
+def _consume_delta(delta, content, calls, streamer, on_hold):
+    """Fold one streamed delta into the text and tool-call accumulators."""
+    frag = delta.get("content")
+    if frag:
+        content.append(frag)
+        if streamer:
+            streamer.feed(frag)
+    if delta.get("tool_calls") and on_hold:
+        on_hold()
+    for tc in delta.get("tool_calls") or []:
+        slot = calls.setdefault(tc.get("index", len(calls)),
+                                {"id": None, "name": "", "arguments": ""})
+        slot["id"] = tc.get("id") or slot["id"]
+        fn = tc.get("function") or {}
+        slot["name"] += fn.get("name") or ""
+        args = fn.get("arguments")
+        if isinstance(args, (dict, list)):
+            args = json.dumps(args)
+        slot["arguments"] += args or ""
+
+
+def _finish_response(content, calls, streamer, stats):
+    """Assemble a non-streaming-shaped response (with _calls and _stats)."""
     message = {"role": "assistant", "content": "".join(content) or None}
     if calls:
         message["tool_calls"] = [
@@ -240,7 +315,68 @@ def _stream_chat(url, payload, on_text=None, on_hold=None):
         # Inline tool-call JSON is cleared from content by _extract_tool_calls.
         streamer.finish(discard=bool(found) and message.get("content") is None)
     response["_calls"] = found
+    response["_stats"] = summarize_stats(stats)
     return response
+
+
+def summarize_stats(raw):
+    """Turn raw stream measurements into the numbers shown to the user.
+
+    Uses Ollama's own timings when it sends them; otherwise estimates from
+    the stream (one chunk is about one token)."""
+    started, first, ended = raw.get("started"), raw.get("first"), raw.get("ended")
+    usage = raw.get("usage") or {}
+    timings = raw.get("timings") or {}
+    out = {
+        "seconds": (ended - started) if started and ended else None,
+        "first_token": (first - started) if started and first else None,
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens") or raw.get("chunks") or 0,
+        "tokens_per_second": timings.get("predicted_per_second"),
+        "prompt_per_second": timings.get("prompt_per_second"),
+        "prompt_ms": timings.get("prompt_ms"),
+    }
+    if out["tokens_per_second"] is None and first and ended and ended > first:
+        out["tokens_per_second"] = raw.get("chunks", 0) / (ended - first)
+    if out["prompt_tokens"] is not None:
+        out["context_tokens"] = out["prompt_tokens"] + (out["completion_tokens"] or 0)
+    return out
+
+
+def merge_stats(total, step):
+    """Combine the stats of the model calls in one agent turn."""
+    if not total:
+        return dict(step)
+    merged = dict(step)  # latest prompt size / speed describe the turn's end
+    merged["seconds"] = (total.get("seconds") or 0) + (step.get("seconds") or 0)
+    merged["completion_tokens"] = ((total.get("completion_tokens") or 0)
+                                   + (step.get("completion_tokens") or 0))
+    merged["first_token"] = total.get("first_token")
+    return merged
+
+
+def model_runtime(host, model):
+    """What Ollama reports about a loaded model: memory, GPU share, context
+    window and when it unloads. None if it isn't loaded (or unreachable)."""
+    try:
+        with urllib.request.urlopen(f"{host}/api/ps", timeout=3) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception:
+        return None
+    for m in data.get("models", []):
+        if m.get("name") == model or m.get("model") == model:
+            size = m.get("size") or 0
+            vram = m.get("size_vram") or 0
+            return {
+                "size": size,
+                "vram": vram,
+                "gpu_share": (vram / size) if size else 0.0,
+                "context_length": m.get("context_length"),
+                "expires_at": m.get("expires_at"),
+                "params": (m.get("details") or {}).get("parameter_size"),
+                "quant": (m.get("details") or {}).get("quantization_level"),
+            }
+    return None
 
 
 def _extract_tool_calls(response):
@@ -515,7 +651,7 @@ class _Renderer:
             self.stream.flush()
 
 
-def agent_turn(host, model, history, confirm=None, out=None):
+def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None):
     """Run one full agent cycle: model -> (tool loop) -> final text.
 
     Streams the model's text to `out` (a _Renderer) as it is generated, and
@@ -523,15 +659,31 @@ def agent_turn(host, model, history, confirm=None, out=None):
     message pairs to `history`, then returns the final assistant text (or
     None if capping out). `confirm` is called as confirm(name, args) before
     each tool runs; if it returns False the tool is skipped and the model is
-    told the user declined. With no confirm callback every tool runs."""
+    told the user declined. With no confirm callback every tool runs.
+
+    `cancel` (a Cancel) lets another thread stop the turn: it then raises
+    KeyboardInterrupt, like Ctrl+C. If `stats` (a dict) is given it is filled
+    with the turn's timing, speed and token counts; a renderer with a
+    stats(dict) method is sent them after each model call, and one with
+    progress(tokens, seconds) gets live updates while the model writes."""
     on_text = out.text if out else None
     on_hold = (lambda: out.wait("preparing a tool call")) if out else None
+    on_progress = getattr(out, "progress", None)
+    on_stats = getattr(out, "stats", None)
     say = out.line if out else (lambda text: print(text, flush=True))
+    turn = {}
     for _ in range(MAX_AGENT_TURNS):
         if out:
             out.wait("thinking")
         response = _stream_chat(f"{host}/v1/chat/completions",
-                                _make_request(model, history, True), on_text, on_hold)
+                                _make_request(model, history, True), on_text, on_hold,
+                                on_progress, cancel)
+        turn = merge_stats(turn, response.get("_stats") or {})
+        if stats is not None:
+            stats.clear()
+            stats.update(turn)
+        if on_stats:
+            on_stats(turn)
         calls = response["_calls"]
         if not calls:
             # No tool call: this is the final answer. Append assistant message.
@@ -555,7 +707,11 @@ def agent_turn(host, model, history, confirm=None, out=None):
                     ],
                 }
             )
+            if cancel:
+                cancel.check()
             if confirm is None or confirm(name, args):
+                if cancel:
+                    cancel.check()
                 if out:
                     out.wait(f"running {name}")
                 ok, output = tools.run_tool(name, args)
@@ -629,8 +785,10 @@ def _out(text=""):
         print(text)
 
 
-def _handle_slash(cmd, session):
-    """Handle a /command in the chat. Returns nothing; may exit."""
+def _handle_slash(cmd, session, say=None):
+    """Handle a /command in the chat. Output goes to say(renderable_or_markup)
+    (the terminal by default). Raises SystemExit for /exit."""
+    say = say or _out
     parts = cmd.split()
     c, rest = parts[0].lower(), parts[1:]
     if c in ("/exit", "/quit", "/bye"):
@@ -638,22 +796,22 @@ def _handle_slash(cmd, session):
     if c == "/help":
         try:
             from . import ui
-            ui.print_help()
+            say(ui.help_renderable())
         except ImportError:
             print("  /help /model [name] /auto /clear /sessions /resume <id> /exit")
         return
     if c == "/clear":
         session.save()
         session.reset()
-        _out("  [dim]started a fresh conversation[/]")
+        say("  [dim]started a fresh conversation[/]")
         return
     if c == "/model":
         if not rest:
             models = installed_models(session.host)
-            _out(f"  model: [bold]{session.model}[/]")
+            say(f"  model: [bold]{session.model}[/]")
             if models:
-                _out("  [dim]installed:[/] " + ", ".join(models))
-                _out("  [dim]switch with /model <name>[/]")
+                say("  [dim]installed:[/] " + ", ".join(models))
+                say("  [dim]switch with /model <name>[/]")
             return
         name = rest[0]
         models = installed_models(session.host)
@@ -662,55 +820,55 @@ def _handle_slash(cmd, session):
             if len(matches) == 1:
                 name = matches[0]
             else:
-                _out(f"  [red]{name} is not downloaded.[/] Installed: {', '.join(models)}")
-                _out(f"  [dim]download it with: superserve models pull {name}[/]")
+                say(f"  [red]{name} is not downloaded.[/] Installed: {', '.join(models)}")
+                say(f"  [dim]download it with: superserve models pull {name}[/]")
                 return
         session.model = name
-        _out(f"  switched to [bold]{name}[/] for this chat "
+        say(f"  switched to [bold]{name}[/] for this chat "
              f"[dim](make it the default with: superserve models use {name})[/]")
         return
     if c == "/auto":
         state = getattr(session.confirm, "state", None)
         if state is None:
-            _out("  auto-approve is not available here")
+            say("  auto-approve is not available here")
             return
         state["allow_all"] = not state["allow_all"]
         if state["allow_all"]:
-            _out("  [yellow]auto-approve on:[/] commands and file changes run without asking")
+            say("  [yellow]auto-approve on:[/] commands and file changes run without asking")
         else:
-            _out("  auto-approve off: you will be asked before commands and file changes")
+            say("  auto-approve off: you will be asked before commands and file changes")
         return
     if c == "/sessions":
         from . import config
         found = config.list_sessions(limit=15)
         if not found:
-            _out("  [dim]no saved conversations yet[/]")
+            say("  [dim]no saved conversations yet[/]")
             return
         try:
             from . import ui
-            ui.console.print(ui.sessions_table(found, session.cwd))
+            say(ui.sessions_table(found, session.cwd))
         except ImportError:
             for r in found:
                 print(f"  {r['id']}  {r.get('title', '')}")
-        _out("  [dim]continue one with /resume <id>[/]")
+        say("  [dim]continue one with /resume <id>[/]")
         return
     if c == "/resume":
         from . import config
         if not rest:
-            _out("  usage: /resume <id>   (see /sessions)")
+            say("  usage: /resume <id>   (see /sessions)")
             return
         try:
             record = config.load_session(rest[0])
         except KeyError as e:
             from rich.markup import escape
-            _out(f"  [red]{escape(e.args[0])}[/]")
+            say(f"  [red]{escape(e.args[0])}[/]")
             return
         session.save()
         session.load(record)
         turns = sum(1 for m in record.get("messages", []) if m.get("role") == "user")
-        _out(f"  resumed [bold]{record.get('title', '')}[/] [dim]({turns} messages)[/]")
+        say(f"  resumed [bold]{record.get('title', '')}[/] [dim]({turns} messages)[/]")
         return
-    _out(f"  unknown command {cmd!r} [dim](try /help)[/]")
+    say(f"  unknown command {cmd!r} [dim](try /help)[/]")
 
 
 def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=None):
@@ -758,11 +916,16 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
         before = len(session.history)
         session.history.append({"role": "user", "content": text})
         out = ui.RichRenderer()
+        turn_stats = {}
         try:
             with ui.safe_interrupts():
                 reply = agent_turn(session.host, session.model, session.history,
-                                   session.confirm, out)
+                                   session.confirm, out, stats=turn_stats)
                 out.end()
+            runtime = model_runtime(session.host, session.model)
+            line = ui.stats_line(turn_stats, runtime)
+            if line:
+                ui.console.print(line)
             if reply is None:
                 ui.console.print("  [yellow]Hit the limit of tool steps for one message; "
                                  "say \"continue\" to keep going.[/]")

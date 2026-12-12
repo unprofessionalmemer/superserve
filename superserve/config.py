@@ -18,6 +18,12 @@ DEFAULT_MODEL = "qwen2.5-coder:14b"
 SETTINGS = {
     "model": (DEFAULT_MODEL, "model used by chat and ask when -m is not given"),
     "auto_approve": (False, "run commands and file changes without asking"),
+    "interface": ("fullscreen", "chat look: fullscreen, or inline (scrolls in the terminal)"),
+}
+
+# Settings that only take certain values.
+CHOICES = {
+    "interface": ("fullscreen", "inline"),
 }
 
 
@@ -76,7 +82,10 @@ def parse_value(key, raw):
         if lowered in ("0", "false", "no", "off"):
             return False
         raise ValueError(f"{key} must be true or false, not {raw!r}")
-    return str(raw)
+    value = str(raw).strip()
+    if key in CHOICES and value not in CHOICES[key]:
+        raise ValueError(f"{key} must be one of: {', '.join(CHOICES[key])} (not {raw!r})")
+    return value
 
 
 def set_value(key, raw):
@@ -93,6 +102,39 @@ def set_value(key, raw):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(stored, indent=2) + "\n")
     return value
+
+
+# ---------------------------------------------------------------------------
+# Input history (same file format as prompt_toolkit's FileHistory, so the
+# inline and full-screen chats share it)
+# ---------------------------------------------------------------------------
+
+def load_input_history(path=None, limit=500):
+    """Earlier chat inputs, oldest first."""
+    path = Path(path or history_path())
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    entries, current = [], []
+    for line in raw.splitlines():
+        if line.startswith("+"):
+            current.append(line[1:])
+        elif current:
+            entries.append("\n".join(current))
+            current = []
+    if current:
+        entries.append("\n".join(current))
+    return entries[-limit:]
+
+
+def append_input_history(text, path=None):
+    path = Path(path or history_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write("\n# " + time.strftime("%Y-%m-%d %H:%M:%S") + "\n")
+        for line in text.split("\n"):
+            f.write("+" + line + "\n")
 
 
 # ---------------------------------------------------------------------------

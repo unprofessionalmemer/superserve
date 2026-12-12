@@ -12,6 +12,7 @@ license = { text = "MIT" }
 dependencies = [
     "rich>=13",
     "prompt_toolkit>=3.0",
+    "textual>=1.0",
 ]
 
 [project.scripts]

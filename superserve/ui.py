@@ -333,6 +333,13 @@ def _lexer_for(path):
 def show_tool_request(name, args, con=None):
     """Show what the agent wants to run or change, in a panel."""
     con = con or console
+    title, body = tool_request_parts(name, args)
+    con.print(Panel(body, title=f"[bold]SuperServe wants to {title}[/]",
+                    title_align="left", border_style="yellow", padding=(0, 1)))
+
+
+def tool_request_parts(name, args):
+    """(title, renderable) describing a tool call that needs approval."""
     if name == "bash":
         body = Syntax(str(args.get("command", "")), "bash", theme="monokai",
                       word_wrap=True, background_color="default")
@@ -366,8 +373,7 @@ def show_tool_request(name, args, con=None):
     else:
         body = Text(f"{name} {args}")
         title = name
-    con.print(Panel(body, title=f"[bold]SuperServe wants to {title}[/]",
-                    title_align="left", border_style="yellow", padding=(0, 1)))
+    return title, body
 
 
 def ask_permission(con=None):
@@ -453,18 +459,24 @@ def welcome(model, cwd, auto_approve, resumed=None):
 
 
 def print_help():
+    console.print(help_renderable())
+
+
+def help_renderable(keys=None):
+    """The chat's commands and keys. `keys` overrides the key list."""
     table = Table.grid(padding=(0, 2))
     table.add_column(style=f"bold {ACCENT}")
     table.add_column()
     for cmd, desc in SLASH_COMMANDS.items():
         table.add_row(cmd, Text(desc))  # Text: show [name] literally, not as markup
     table.add_row("", "")
-    for key, desc in (("Enter", "send"), ("Alt+Enter", "new line"),
-                      ("↑ / ↓", "previous / next message"),
-                      ("Ctrl+C", "stop the current reply, or clear the line"),
-                      ("Ctrl+D", "quit")):
+    keys = keys or (("Enter", "send"), ("Alt+Enter", "new line"),
+                    ("↑ / ↓", "previous / next message"),
+                    ("Ctrl+C", "stop the current reply, or clear the line"),
+                    ("Ctrl+D", "quit"))
+    for key, desc in keys:
         table.add_row(Text(key, style="bold"), desc)
-    console.print(Padding(table, (0, 0, 0, 2)))
+    return Padding(table, (0, 0, 0, 2))
 
 
 def sessions_table(sessions, current_cwd=None, width=None):
@@ -496,12 +508,82 @@ def sessions_table(sessions, current_cwd=None, width=None):
 
 
 # ---------------------------------------------------------------------------
+# Speed, context and hardware details
+# ---------------------------------------------------------------------------
+
+def fmt_tokens(n):
+    """1234 -> '1.2k'."""
+    if n is None:
+        return "?"
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(int(n))
+
+
+def fmt_seconds(sec):
+    if sec is None:
+        return "?"
+    if sec < 10:
+        return f"{sec:.1f}s"
+    if sec < 60:
+        return f"{sec:.0f}s"
+    return f"{int(sec // 60)}m {int(sec % 60):02d}s"
+
+
+def fmt_bytes(n):
+    if not n:
+        return "0"
+    gb = n / 1024 ** 3
+    return f"{gb:.1f} GB" if gb >= 1 else f"{n / 1024 ** 2:.0f} MB"
+
+
+def context_level(used, window):
+    """'ok', 'warn' (over 75%) or 'full' (over 95%: older text is being cut)."""
+    if not used or not window:
+        return "ok"
+    share = used / window
+    return "full" if share > 0.95 else "warn" if share > 0.75 else "ok"
+
+
+def context_bar(used, window, width=10):
+    """A small meter like ▰▰▰▰▱▱▱▱▱▱ 41% coloured by how full it is."""
+    if not used or not window:
+        return Text("context ?", style="dim")
+    share = min(used / window, 1.0)
+    filled = round(share * width)
+    style = {"ok": "green", "warn": "yellow", "full": "red"}[context_level(used, window)]
+    t = Text("▰" * filled, style=style)
+    t.append("▱" * (width - filled), style="dim")
+    t.append(f" {share:.0%}", style=style)
+    return t
+
+
+def stats_line(stats, runtime=None):
+    """One dim line under a reply: time, speed, tokens, context use."""
+    if not stats or not stats.get("seconds"):
+        return None
+    parts = [f"⏱ {fmt_seconds(stats['seconds'])}"]
+    if stats.get("tokens_per_second"):
+        parts.append(f"{stats['tokens_per_second']:.1f} tok/s")
+    if stats.get("completion_tokens"):
+        parts.append(f"{fmt_tokens(stats['completion_tokens'])} tokens")
+    t = Text("  " + " · ".join(parts), style="dim")
+    window = (runtime or {}).get("context_length")
+    used = stats.get("context_tokens")
+    if used and window:
+        t.append(" · context ", style="dim")
+        t.append_text(context_bar(used, window, width=8))
+        t.append(f" {fmt_tokens(used)}/{fmt_tokens(window)}", style="dim")
+        if context_level(used, window) == "full":
+            t.append("  older messages no longer fit", style="red")
+    return t
+
+
+# ---------------------------------------------------------------------------
 # Top-level help
 # ---------------------------------------------------------------------------
 
 HELP_SECTIONS = [
     ("Chat", [
-        ("superserve", "chat with the agent in this folder"),
+        ("superserve", "chat with the agent in this folder (full screen)"),
         ("chat -c", "continue the last chat in this folder"),
         ("chat -r <id>", "resume a saved chat (see `sessions`)"),
         ('ask "<question>"', "one question, answer printed; pipe input in with |"),
@@ -549,6 +631,7 @@ def print_main_help(version):
     table.add_column()
     table.add_row("-m, --model <name>", "use this model instead of the default")
     table.add_row("-y, --yes", "run commands and file changes without asking")
+    table.add_row("--inline", "chat scrolling in the terminal instead of full screen")
     console.print(Padding(table, (0, 0, 0, 2)))
     console.print()
     console.print(Text("Run `superserve <command> -h` for a command's options.", style="dim"))

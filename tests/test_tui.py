@@ -1,0 +1,222 @@
+"""Tests for the full-screen chat, driven headlessly with Textual's pilot."""
+import asyncio
+import io
+import json
+import os
+import tempfile
+import time
+from unittest import mock
+
+from superserve import chat, tui
+from textual.widgets import Markdown, Static
+
+
+RUNTIME = {"size": 10 * 1024 ** 3, "vram": 6 * 1024 ** 3, "gpu_share": 0.6,
+           "context_length": 4096, "expires_at": None, "params": "14.8B", "quant": "Q4_K_M"}
+
+
+def _sse(*events):
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+    return io.BytesIO(body.encode())
+
+
+def _text_reply(*frags, usage=True):
+    events = [{"choices": [{"delta": {"content": f}}]} for f in frags]
+    if usage:
+        events.append({"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 40},
+                       "timings": {"predicted_per_second": 31.5, "prompt_per_second": 400,
+                                   "prompt_ms": 200}})
+    return _sse(*events)
+
+
+def _tool_reply(name, args):
+    return _sse({"choices": [{"delta": {"tool_calls": [
+        {"index": 0, "id": "c1", "function": {"name": name, "arguments": json.dumps(args)}}]}}]})
+
+
+class SlowStream:
+    """A reply that trickles out forever, until the reader stops."""
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    def __iter__(self):
+        for i in range(10_000):
+            time.sleep(0.02)
+            yield f'data: {json.dumps({"choices": [{"delta": {"content": f"word{i} "}}]})}\n'.encode()
+
+
+def _run(replies, test, size=(120, 40), **app_kw):
+    """Run the app with canned model replies, then the async test(pilot, app)."""
+    queue = list(replies)
+
+    def fake_open(url, payload):
+        return queue.pop(0)
+
+    async def main():
+        with mock.patch.object(chat, "_open", fake_open), \
+             mock.patch.object(chat, "model_runtime", lambda host, model: RUNTIME):
+            app = tui.SuperServeApp("test-model", "http://h", system="sys", **app_kw)
+            async with app.run_test(size=size) as pilot:
+                await test(pilot, app)
+
+    asyncio.run(main())
+
+
+async def _until(pilot, cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        await pilot.pause(0.05)
+        if cond():
+            return True
+    raise AssertionError("condition not met in time")
+
+
+async def _send(pilot, app, text):
+    app.input.load_text(text)
+    await pilot.press("enter")
+
+
+def _plain(widget):
+    """A Static's content as plain text."""
+    from rich.console import Console
+    con = Console(file=io.StringIO(), width=200, color_system=None)
+    con.print(widget.content)
+    return con.file.getvalue()
+
+
+def _texts(app, kind=Static):
+    return " ".join(_plain(w) for w in app.query(kind))
+
+
+def test_starts_with_welcome_and_details_panel():
+    async def t(pilot, app):
+        await pilot.pause(0.2)
+        assert "SuperServe" in _texts(app)
+        model_panel = _plain(app.query_one("#p-model", Static))
+        assert "GPU 60%" in model_panel and "4,096 tokens" in model_panel
+    _run([], t)
+
+
+def test_message_streams_markdown_and_shows_stats():
+    async def t(pilot, app):
+        await _send(pilot, app, "hello")
+        await _until(pilot, lambda: not app.running and app.last_stats)
+        await pilot.pause(0.2)
+        md = app.query(Markdown).last()
+        assert "Hi" in md.source and "there" in md.source
+        speed = _plain(app.query_one("#p-speed", Static))
+        assert "31.5 tok/s" in speed
+        ctx = _plain(app.query_one("#p-context", Static))
+        assert "940 of 4,096" in ctx
+        assert app.session.history[-1]["content"] == "Hi **there**."
+    _run([_text_reply("Hi ", "**there**.")], t)
+
+
+def test_approval_dialog_allows_tool():
+    target = os.path.join(tempfile.mkdtemp(), "made.txt")
+
+    async def t(pilot, app):
+        await _send(pilot, app, "make a file")
+        await _until(pilot, lambda: isinstance(app.screen, tui.ConfirmScreen))
+        labels = [str(b.label) for b in app.screen.query("Button")]
+        assert labels == ["Allow (y)", "Deny (n)", "Always this chat (a)"]
+        await pilot.press("y")
+        await _until(pilot, lambda: not app.running)
+        assert open(target).read() == "hi"
+        files = _plain(app.query_one("#p-files", Static))
+        assert "made.txt" in files
+    _run([_tool_reply("write", {"path": target, "content": "hi"}), _text_reply("Done.")], t)
+
+
+def test_approval_dialog_deny_with_escape():
+    target = os.path.join(tempfile.mkdtemp(), "nope.txt")
+
+    async def t(pilot, app):
+        await _send(pilot, app, "make a file")
+        await _until(pilot, lambda: isinstance(app.screen, tui.ConfirmScreen))
+        await pilot.press("escape")  # denies; does not stop the whole reply
+        await _until(pilot, lambda: not app.running)
+        assert not os.path.exists(target)
+        assert "declined" in _texts(app)
+        assert app.session.history[-1]["content"] == "OK, I won't."
+    _run([_tool_reply("write", {"path": target, "content": "x"}), _text_reply("OK, I won't.")], t)
+
+
+def test_escape_stops_a_reply():
+    async def t(pilot, app):
+        await _send(pilot, app, "write forever")
+        await _until(pilot, lambda: app.state == "stream")
+        await pilot.press("escape")
+        await _until(pilot, lambda: not app.running)
+        await pilot.pause(0.2)
+        assert "stopped" in _texts(app)
+        assert [m["role"] for m in app.session.history] == ["system"]  # exchange dropped
+    _run([SlowStream()], t)
+
+
+def test_slash_help_and_clear():
+    async def t(pilot, app):
+        await _send(pilot, app, "/help")
+        await pilot.pause(0.2)
+        assert "Ctrl+B" in _texts(app)
+        await _send(pilot, app, "hello")
+        await _until(pilot, lambda: not app.running and len(app.session.history) > 1)
+        old_id = app.session.id
+        await _send(pilot, app, "/clear")
+        await pilot.pause(0.2)
+        assert app.session.id != old_id
+        assert len(app.query(Markdown)) == 0
+    _run([_text_reply("Hi.")], t)
+
+
+def test_up_arrow_recalls_previous_message():
+    async def t(pilot, app):
+        await _send(pilot, app, "first question")
+        await _until(pilot, lambda: not app.running and len(app.session.history) > 2)
+        await pilot.press("up")
+        assert app.input.text == "first question"
+        await pilot.press("down")
+        assert app.input.text == ""
+    _run([_text_reply("Answer.")], t)
+
+
+def test_ctrl_j_adds_a_line_instead_of_sending():
+    async def t(pilot, app):
+        app.input.load_text("line one")
+        app.input.move_cursor((0, 8))
+        await pilot.press("ctrl+j")
+        await pilot.press("x")
+        assert app.input.text == "line one\nx"
+        assert len(app.session.history) == 1  # nothing sent
+    _run([], t)
+
+
+def test_panel_toggles_and_hides_on_narrow_terminal():
+    async def t(pilot, app):
+        await pilot.pause(0.1)
+        assert app.query_one("#side").has_class("hidden")
+        await pilot.press("ctrl+b")
+        assert not app.query_one("#side").has_class("hidden")
+    _run([], t, size=(80, 30))
+
+
+def test_resumed_chat_shows_earlier_messages():
+    record = {"id": "old-1", "title": "earlier",
+              "messages": [{"role": "user", "content": "what is up"},
+                           {"role": "assistant", "content": "not much"}]}
+
+    async def t(pilot, app):
+        await pilot.pause(0.3)
+        assert "what is up" in _texts(app)
+        assert any("not much" in m.source for m in app.query(Markdown))
+        assert app.session.id == "old-1"
+    _run([], t, resume=record)
+
+
+def test_files_panel_shows_paths_relative_to_the_chat_folder():
+    async def t(pilot, app):
+        app.session.cwd = "/work/proj"
+        assert app._show_path("/work/proj/src/a.py") == "src/a.py"
+        assert app._show_path("/elsewhere/b.py") == "/elsewhere/b.py"
+    _run([], t)
