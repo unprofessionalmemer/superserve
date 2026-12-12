@@ -1,0 +1,42 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[test]"
+      - run: python -m pytest -q tests
+
+  npm-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Versions match
+        run: |
+          py=$(python -c "import superserve; print(superserve.__version__)")
+          js=$(node -p "require('./package.json').version")
+          test "$py" = "$js" || { echo "package.json is $js but superserve/__init__.py is $py"; exit 1; }
+      - name: Install from the packed tarball and run it
+        run: |
+          npm pack
+          npm install -g ./superserve-*.tgz
+          SUPERSERVE_VENV=$RUNNER_TEMP/venv superserve --version

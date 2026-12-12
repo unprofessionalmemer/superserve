@@ -25,15 +25,34 @@ executes the tool and reads the result.
 
 ## Requirements
 
-- **Ollama** (installed automatically, or manually)
+- Linux or macOS, with **Python 3.9+**
+- **Ollama**: `superserve setup` downloads it for you on Linux (no sudo), or
+  install it yourself from [ollama.com](https://ollama.com)
 - A GPU or CPU with enough resources for the model (see below)
-- **pi** coding agent
+- Optional: the **pi** coding agent, to use SuperServe's model inside pi
 
-## Quick start
+## Install
+
+With npm (it sets up its own Python environment on first run):
 
 ```bash
-./install.sh           # once: Python environment, Ollama, a model, pi setup
+npm install -g superserve
+superserve setup       # once: download Ollama and a model, set up pi
 superserve             # chat with the agent in the current folder
+```
+
+With pip:
+
+```bash
+pip install git+https://github.com/unprofessionalmemer/superserve
+superserve setup
+```
+
+From source:
+
+```bash
+git clone https://github.com/unprofessionalmemer/superserve ~/.SuperServe
+cd ~/.SuperServe && ./install.sh
 ```
 
 `superserve` is on your `PATH`, so run it from whichever project you're working
@@ -333,20 +352,20 @@ helper server, and `superserve down` stops both servers.
 
 ## Where Ollama lives
 
-If installation via the official script fails (usually because `sudo`/
-a root terminal is unavailable), SuperServe installs Ollama **user-locally**
-under this project, with the binary at:
+If Ollama isn't on your `PATH`, SuperServe installs it **for your user only**
+(no sudo needed):
 
 ```text
-~/.SuperServe/.ollama/bin/ollama
+~/.local/share/superserve/ollama/bin/ollama   # npm or pip install
+~/.SuperServe/.ollama/bin/ollama              # source checkout (install.sh)
 ```
 
-The CLI auto-detects this location, so `superserve up`/`status`/`doctor`
-work whether Ollama is on your `PATH` or only in the project directory.
+The CLI auto-detects these locations, so `superserve up`/`status`/`doctor`
+work whether Ollama is on your `PATH` or installed by SuperServe.
 
-The `superserve` command itself is linked into `~/.local/bin` (which is on
-`PATH`), so it can be run from any directory. `superserve pi install` recreates
-that link automatically.
+In a source checkout, the `superserve` command is linked into `~/.local/bin`
+(which is on `PATH`), so it can be run from any directory. `superserve pi
+install` recreates that link automatically.
 
 Small local models can be over-eager to call tools, turning a simple text question
 into an unexpected command or file write. To keep the behavior sane, SuperServe

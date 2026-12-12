@@ -1,0 +1,43 @@
+{
+  "name": "superserve",
+  "version": "0.2.0",
+  "description": "A free AI coding agent that runs on your own computer (Qwen2.5-Coder via Ollama, with pi integration).",
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "ollama",
+    "qwen",
+    "local-llm",
+    "cli",
+    "pi"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/unprofessionalmemer/superserve#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unprofessionalmemer/superserve.git"
+  },
+  "bugs": {
+    "url": "https://github.com/unprofessionalmemer/superserve/issues"
+  },
+  "bin": {
+    "superserve": "npm/superserve.js"
+  },
+  "files": [
+    "npm/superserve.js",
+    "superserve/*.py",
+    "pyproject.toml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "scripts": {
+    "test": "python3 -m pytest -q tests"
+  }
+}

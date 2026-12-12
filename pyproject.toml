@@ -1,22 +1,43 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "superserve"
-version = "0.1.0"
-description = "Local zero-cost AI coding assistant (Qwen2.5-Coder via Ollama, with pi integration)."
+dynamic = ["version"]
+description = "A free AI coding agent that runs on your own computer (Qwen2.5-Coder via Ollama, with pi integration)."
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["ai", "coding-agent", "ollama", "qwen", "local-llm", "cli", "pi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development",
+]
 dependencies = [
     "rich>=13",
     "prompt_toolkit>=3.0",
     "textual>=1.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/unprofessionalmemer/superserve"
+Issues = "https://github.com/unprofessionalmemer/superserve/issues"
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
 [project.scripts]
 superserve = "superserve.cli:main"
 
 [tool.setuptools]
 packages = ["superserve"]
+
+[tool.setuptools.dynamic]
+version = { attr = "superserve.__version__" }

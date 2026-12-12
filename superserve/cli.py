@@ -37,7 +37,12 @@ PROXY_COMPAT_ENDPOINT = "http://localhost:11435/v1"
 AGENT_DIR = Path(os.environ.get("PI_CODING_AGENT_DIR", "~/.pi/agent")).expanduser()
 
 # User-local installation directory for Ollama (set up when no sudo is available).
-LOCAL_OLlama_DIR = Path(__file__).resolve().parent.parent / ".ollama"
+# A source checkout keeps it in the project folder (where install.sh puts it);
+# an npm or pip install keeps it with SuperServe's other data.
+SOURCE_ROOT = Path(__file__).resolve().parent.parent
+_CHECKOUT_OLLAMA = SOURCE_ROOT / ".ollama"
+LOCAL_OLlama_DIR = (_CHECKOUT_OLLAMA if (SOURCE_ROOT / "install.sh").is_file()
+                    or _CHECKOUT_OLLAMA.is_dir() else config.data_dir() / "ollama")
 
 
 def _ui():
@@ -48,8 +53,7 @@ def _ui():
     except ImportError as e:
         sys.stderr.write(
             f"SuperServe's terminal UI needs the 'rich' and 'prompt_toolkit' packages ({e}).\n"
-            f"Install them with:  {Path(__file__).resolve().parent.parent}/install.sh\n"
-            "or:  pip install rich prompt_toolkit\n")
+            "Install them with:  pip install rich prompt_toolkit textual\n")
         raise SystemExit(1)
 
 
@@ -270,7 +274,7 @@ def _use_fullscreen(args):
         import textual  # noqa: F401
     except ImportError:
         _ui().console.print("[yellow]The full-screen chat needs the 'textual' package "
-                            "(run ./install.sh); using the inline chat.[/]")
+                            "(pip install textual); using the inline chat.[/]")
         return False
     return True
 
@@ -485,7 +489,7 @@ def cmd_doctor(args):
         import rich  # noqa: F401
         ui.check_row(t, True, "terminal UI", "rich + prompt_toolkit")
     except ImportError:
-        ui.check_row(t, False, "terminal UI", "packages missing", "./install.sh")
+        ui.check_row(t, False, "terminal UI", "packages missing", "pip install rich prompt_toolkit textual")
     ui.console.print(t)
 
 
@@ -612,16 +616,50 @@ def cmd_config_path(args):
 # Setup & pi
 # ---------------------------------------------------------------------------
 
+OLLAMA_RELEASES = "https://github.com/ollama/ollama/releases"
+
+
+def install_ollama_locally():
+    """Download Ollama's Linux build into LOCAL_OLlama_DIR (no sudo needed).
+    Returns True on success."""
+    import platform
+    import tempfile
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
+        platform.machine().lower())
+    if sys.platform != "linux" or not arch:
+        print("SuperServe can only download Ollama by itself on Linux (x86-64 or ARM).")
+        print("Install it from https://ollama.com, then run: superserve setup")
+        return False
+    for tool in ("curl", "tar", "zstd"):
+        if not _which(tool):
+            print(f"Downloading Ollama needs '{tool}', which isn't installed.")
+            print("Install it, or install Ollama from https://ollama.com")
+            return False
+    url = f"{OLLAMA_RELEASES}/latest/download/ollama-linux-{arch}.tar.zst"
+    LOCAL_OLlama_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"Downloading Ollama (about 1.7 GB) into {LOCAL_OLlama_DIR} …")
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = os.path.join(tmp, "ollama.tar.zst")
+        steps = [["curl", "-fL", "--progress-bar", "-o", archive, url],
+                 ["tar", "--use-compress-program=zstd", "-xf", archive,
+                  "-C", str(LOCAL_OLlama_DIR)]]
+        for step in steps:
+            if subprocess.run(step).returncode != 0:
+                print("Ollama couldn't be downloaded. Install it from https://ollama.com")
+                return False
+    ok = (LOCAL_OLlama_DIR / "bin" / "ollama").is_file()
+    print(f"Installed Ollama at {LOCAL_OLlama_DIR / 'bin' / 'ollama'}" if ok
+          else "The download didn't contain Ollama. Install it from https://ollama.com")
+    return ok
+
+
 def cmd_install(args):
     """Install the Ollama backend if missing."""
     if cmd_instance_has_ollama():
         print(f"Ollama is already installed ({_ollama_bin()}).")
-        return
-    installer = Path(__file__).resolve().parent.parent / "install.sh"
-    print("Ollama isn't installed. SuperServe's installer can set it up for you")
-    print(f"(without sudo, under {LOCAL_OLlama_DIR}):")
-    print(f"  {installer}")
-    print("or install it system-wide with the official script from https://ollama.com")
+        return True
+    print("Ollama isn't installed. Installing it for your user only (no sudo).")
+    return install_ollama_locally()
 
 
 def cmd_pull(args):
@@ -635,8 +673,7 @@ def cmd_setup(args):
     model = _model(args)
     ui = _ui()
     ui.console.print("[bold]Setting up SuperServe[/]")
-    if not cmd_instance_has_ollama():
-        cmd_install(args)
+    if not cmd_instance_has_ollama() and not cmd_install(args):
         raise SystemExit(1)
     ensure_server()
     if model not in list_models():
