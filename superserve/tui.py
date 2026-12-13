@@ -77,6 +77,10 @@ class TuiRenderer:
         if self.app.state != "stream":
             self.app.set_state("stream")
 
+    def reasoning(self, frag):
+        if frag:
+            self._put("reasoning", frag)
+
     def stats(self, stats):
         self._put("stats", dict(stats))
 
@@ -174,6 +178,154 @@ class ToolLine(Static):
         t = self.head.copy()
         t.append("\n  ⎿ " + summary, style=style)
         self.update(t)
+
+
+class Thinking(Static):
+    """The model at work, shown in the chat: "⠋ thinking 4s", with a thinking
+    model's reasoning streaming below it. Afterwards it shrinks to "∴ thought
+    for 12s", which can be clicked to read the reasoning again."""
+
+    TAIL = 6  # reasoning lines shown while it's thinking
+
+    def __init__(self, label):
+        self.label = label
+        self.started = time.monotonic()
+        self.ended = None
+        self.reason = ""
+        self.expanded = False
+        super().__init__("", classes="thinking")
+
+    @property
+    def done(self):
+        return self.ended is not None
+
+    def add(self, text):
+        self.reason += text
+
+    def finish(self):
+        self.ended = time.monotonic()
+        self.draw()
+
+    def draw(self, spin="⠋"):
+        seconds = (self.ended or time.monotonic()) - self.started
+        reason = self.reason.strip()
+        t = Text()
+        if not self.done:
+            t.append(f"{spin} {self.label} {ui.fmt_seconds(seconds)}", style="yellow")
+            if reason:
+                lines = reason.splitlines()
+                tail = "\n".join(lines[-self.TAIL:])
+                if len(lines) > self.TAIL:
+                    tail = "…\n" + tail
+                t.append("\n" + tail, style="dim italic")
+        else:
+            t.append(f"∴ thought for {ui.fmt_seconds(seconds)}", style="dim")
+            if self.expanded:
+                t.append("  (click to hide)\n", style="dim")
+                t.append(reason, style="dim italic")
+            else:
+                t.append("  (click to show)", style="dim")
+        self.update(t)
+
+    def on_click(self):
+        if self.done and self.reason.strip():
+            self.expanded = not self.expanded
+            self.draw()
+
+
+class CodeBlock(Static):
+    """A code block from a reply, kept compact in the chat: one header line
+    ("▸ css · 42 lines") that expands to the highlighted code when clicked.
+    Short blocks start open. "copy" on the header copies the code."""
+
+    OPEN_UP_TO = 8   # blocks this short are shown open
+    TAIL = 3         # lines shown while it's being written
+    COPY = "⧉ copy"
+
+    def __init__(self, lang=""):
+        self.lang = (lang or "").split()[0] if (lang or "").strip() else ""
+        self.code = ""
+        self.done = False
+        self.expanded = False
+        self._copy_at = None  # column where "copy" starts on the header
+        super().__init__("", classes="code")
+        self.draw()
+
+    @property
+    def lines(self):
+        return self.code.rstrip("\n").count("\n") + 1 if self.code.strip() else 0
+
+    def add(self, text):
+        self.code += text
+        self.draw()
+
+    def finish(self):
+        self.done = True
+        self.expanded = self.lines <= self.OPEN_UP_TO
+        self.draw()
+
+    def _syntax(self, code):
+        from rich.syntax import Syntax
+        return Syntax(code.rstrip("\n") or " ", self.lang or "text", theme="monokai",
+                      background_color="default", word_wrap=True,
+                      line_numbers=self.lines > self.OPEN_UP_TO)
+
+    def draw(self):
+        n = self.lines
+        head = Text()
+        if not self.done:
+            head.append("▾ " if self.code else "▸ ", style="cyan")
+            head.append(self.lang or "code", style="bold cyan")
+            head.append(f" · writing… {n} line{'s' * (n != 1)}", style="dim")
+            tail = "\n".join(self.code.rstrip("\n").splitlines()[-self.TAIL:])
+            self._copy_at = None
+            self.update(Group(head, self._syntax(tail)) if tail.strip() else head)
+            return
+        head.append("▾ " if self.expanded else "▸ ", style="cyan")
+        head.append(self.lang or "code", style="bold cyan")
+        head.append(f" · {n} line{'s' * (n != 1)}", style="dim")
+        if n > self.OPEN_UP_TO:
+            head.append("  click to " + ("collapse" if self.expanded else "expand"), style="dim")
+        head.append("   ")
+        self._copy_at = head.cell_len
+        head.append(self.COPY, style="cyan")
+        self.update(Group(head, self._syntax(self.code)) if self.expanded else head)
+
+    def on_click(self, event):
+        if not self.done:
+            return
+        if event.y == 0 and self._copy_at is not None and event.x >= self._copy_at:
+            self.app.copy_to_clipboard(self.code.rstrip("\n") + "\n")
+            self.app.notify("Code copied", timeout=2)
+            return
+        self.expanded = not self.expanded
+        self.draw()
+
+
+_FENCE = ("```", "~~~")
+
+
+def split_code(text):
+    """A finished reply as parts: ("md", text) and ("code", lang, code)."""
+    parts, md, code, lang = [], [], None, ""
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if code is None and stripped.startswith(_FENCE):
+            if "".join(md).strip():
+                parts.append(("md", "".join(md)))
+            md, code, lang = [], [], stripped[3:].strip()
+        elif code is not None and stripped.startswith(_FENCE) and not stripped.strip("`~"):
+            parts.append(("code", lang, "".join(code)))
+            code = None
+        elif code is not None:
+            code.append(line)
+        else:
+            md.append(line)
+    if code is not None:
+        parts.append(("code", lang, "".join(code)))
+    elif "".join(md).strip():
+        parts.append(("md", "".join(md)))
+    return parts
 
 
 def _result_summary(name, ok, output):
@@ -602,6 +754,8 @@ class SuperServeApp(App):
     #side.hidden { display: none; }
     .user { margin: 1 0 0 0; }
     .tool { margin: 0 0 0 1; }
+    .thinking { margin: 0 0 0 1; }
+    .code { margin: 0 0 1 1; padding: 0 1; background: $boost; }
     .note { margin: 0 0 0 1; color: $text-muted; }
     .note.error { color: $error; }
     .note.welcome { margin: 0; color: $text; }
@@ -664,6 +818,10 @@ class SuperServeApp(App):
         self.state, self.state_label, self.state_since = "idle", "", time.monotonic()
         self.live_tokens, self.live_seconds = 0, 0.0
         self.current_md = None
+        self.current_code = None   # the CodeBlock being written into
+        self._pending_text = ""    # reply text held until its line is complete
+        self._line_start = True
+        self.thinking = None  # the Thinking block in the chat, while the model works
         self.tool_lines = []
         self.last_stats = {}
         self.runtime = None
@@ -744,6 +902,7 @@ class SuperServeApp(App):
             self.state_since = time.monotonic()
 
     def _tick(self):
+        self._thinking_tick()
         left = Text()
         elapsed = time.monotonic() - self.state_since
         spin = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
@@ -923,6 +1082,18 @@ class SuperServeApp(App):
             while self.events:
                 event = self.events.popleft()
                 kind = event[0]
+                if kind == "reasoning":
+                    parts = [event[1]]
+                    while self.events and self.events[0][0] == "reasoning":
+                        parts.append(self.events.popleft()[1])
+                    self._show_thinking(force=True).add("".join(parts))
+                    self.thinking.draw(self._spin())
+                    continue
+                if kind in ("tool_call", "note", "helper", "end"):
+                    self._end_thinking()
+                    await self._end_reply_text()
+                if kind == "end":
+                    continue
                 if kind == "text":
                     parts = [event[1]]
                     while self.events and self.events[0][0] == "text":
@@ -1012,7 +1183,91 @@ class SuperServeApp(App):
                              self.session.profile if accel.is_active(self.session.profile) else "")
         self.refresh_details()
 
+    # -- the thinking block in the chat ----------------------------------------
+    THINKING_LABELS = ("thinking", "loading the model", "preparing a tool call")
+    THINKING_DELAY = 0.4  # seconds before the block appears, so quick steps don't flicker
+
+    def _spin(self):
+        return SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
+
+    def _show_thinking(self, force=False):
+        """The live thinking block, added to the chat if it isn't there yet."""
+        if self.thinking is None:
+            if not force and time.monotonic() - self.state_since < self.THINKING_DELAY:
+                return None
+            self.thinking = Thinking(self.state_label if self.state == "wait" else "thinking")
+            self.thinking.started = min(self.state_since, time.monotonic())
+            self.current_md = None  # text after it goes below it
+            self.chat_log.mount(self.thinking)
+        return self.thinking
+
+    def _end_thinking(self):
+        """Close the block: keep it as "thought for Ns" if there was reasoning
+        to read, otherwise remove it."""
+        block, self.thinking = self.thinking, None
+        if block is None:
+            return
+        if block.reason.strip():
+            block.finish()
+        else:
+            block.remove()
+
+    def _thinking_tick(self):
+        busy = self.state == "wait" and self.state_label in self.THINKING_LABELS
+        if busy or (self.thinking is not None and self.thinking.reason and self.state == "wait"):
+            block = self._show_thinking()
+            if block is not None:
+                if busy:
+                    block.label = self.state_label
+                block.draw(self._spin())
+        elif self.thinking is not None:
+            self._end_thinking()
+
     async def _append_text(self, text):
+        """Stream reply text into the chat: prose as markdown, fenced code into
+        a CodeBlock. Text is split at line starts, where fences can begin."""
+        if text.strip():
+            self._end_thinking()
+        self._pending_text += text
+        while self._pending_text:
+            nl = self._pending_text.find("\n")
+            if self.current_code is not None:
+                if nl < 0:
+                    break  # code goes in whole lines, so a closing fence is seen
+                line, self._pending_text = (self._pending_text[:nl + 1],
+                                            self._pending_text[nl + 1:])
+                s = line.strip()
+                if s.startswith(_FENCE) and not s.strip("`~"):
+                    self.current_code.finish()
+                    self.current_code = None
+                    self._line_start = True
+                else:
+                    self.current_code.add(line)
+                continue
+            head = self._pending_text.lstrip(" ")
+            maybe_fence = bool(head) and any(f.startswith(head[:3]) for f in _FENCE)
+            if self._line_start and (maybe_fence or not head):
+                if nl < 0:
+                    break  # might be a fence: wait for the rest of the line
+                line, self._pending_text = (self._pending_text[:nl + 1],
+                                            self._pending_text[nl + 1:])
+                if line.strip().startswith(_FENCE):
+                    self.current_md = None
+                    self.current_code = CodeBlock(line.strip()[3:].strip())
+                    await self.chat_log.mount(self.current_code)
+                    continue
+                await self._append_md(line)
+                self._line_start = True
+                continue
+            if nl < 0:
+                chunk, self._pending_text = self._pending_text, ""
+            else:
+                chunk, self._pending_text = (self._pending_text[:nl + 1],
+                                             self._pending_text[nl + 1:])
+            await self._append_md(chunk)
+            self._line_start = chunk.endswith("\n")
+
+    async def _append_md(self, text):
         if self.current_md is None:
             if not text.strip():
                 return
@@ -1020,6 +1275,20 @@ class SuperServeApp(App):
             await self.chat_log.mount(self.current_md)
             text = text.lstrip("\n")
         await self.current_md.append(text)
+
+    async def _end_reply_text(self):
+        """The model stopped writing (a tool call, a note or the end): show what
+        was held back and close an open code block."""
+        pending, self._pending_text = self._pending_text, ""
+        if self.current_code is not None:
+            if pending.strip() and not pending.strip().startswith(_FENCE):
+                self.current_code.add(pending)
+            self.current_code.finish()
+            self.current_code = None
+        elif pending:
+            await self._append_md(pending)
+        self._line_start = True
+        self.current_md = None
 
     def _record_activity(self, name, args):
         summary = f"{name} {ui._summarize_args(name, args)}"
@@ -1117,6 +1386,8 @@ class SuperServeApp(App):
     async def _clear_log(self):
         await self.chat_log.remove_children()
         self.current_md = None
+        self.current_code, self._pending_text, self._line_start = None, "", True
+        self.thinking = None
         self.tool_lines = []
         self.last_stats = {}
         self.activity, self.files_read, self.files_changed = [], [], []
@@ -1130,6 +1401,8 @@ class SuperServeApp(App):
         for m in messages:
             role = m.get("role")
             if role == "user":
+                if str(m.get("content", "")).startswith(chat.AUTO_PREFIX):
+                    continue  # SuperServe's own reminder to the model
                 self.chat_log.mount(UserMessage(str(m.get("content", ""))))
             elif role == "assistant":
                 for tc in m.get("tool_calls") or []:
@@ -1142,8 +1415,14 @@ class SuperServeApp(App):
                     line = ToolLine(fn.get("name", "?"), args if isinstance(args, dict) else {})
                     pending[tc.get("id")] = line
                     self.chat_log.mount(line)
-                if m.get("content"):
-                    self.chat_log.mount(Markdown(str(m["content"])))
+                for part in split_code(str(m.get("content") or "")):
+                    if part[0] == "md":
+                        self.chat_log.mount(Markdown(part[1]))
+                    else:
+                        block = CodeBlock(part[1])
+                        block.code = part[2]
+                        block.finish()
+                        self.chat_log.mount(block)
             elif role == "tool":
                 line = pending.get(m.get("tool_call_id"))
                 if line is not None:
@@ -1168,7 +1447,8 @@ class SuperServeApp(App):
         try:
             reply = chat.agent_turn(session.host, session.model, session.history,
                                     self.confirm, out, cancel=self.cancel, stats=turn_stats,
-                                    ask=session.ask, delegate=session.delegate)
+                                    ask=session.ask, delegate=session.delegate,
+                                    nudge_edits=True)
             if reply is None:
                 out.line("Hit the limit of tool steps for one message; say \"continue\" "
                          "to keep going.")
@@ -1183,6 +1463,7 @@ class SuperServeApp(App):
             del session.history[before:]
             self.events.append(("note", f"⚠ {e}", None))
         finally:
+            self.events.append(("end",))
             self.running = False
             self.cancel = None
             self.helpers = {}

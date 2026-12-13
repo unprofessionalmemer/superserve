@@ -2,6 +2,7 @@
 import io
 import json
 from unittest import mock
+import pytest
 
 from superserve import chat
 
@@ -153,3 +154,57 @@ def test_held_tool_call_triggers_on_hold():
     with mock.patch.object(chat, "_open", lambda u, p: events):
         chat._stream_chat("http://h", {}, lambda t: None, lambda: held.append(1))
     assert held == [1]
+
+
+# ---- thinking models ----
+
+def _reason_stream(*deltas):
+    body = "".join(f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n" for d in deltas)
+    return io.BytesIO((body + "data: [DONE]\n\n").encode())
+
+
+def _collect(*deltas):
+    reason, text = [], []
+    with mock.patch.object(chat, "_open", lambda u, p: _reason_stream(*deltas)):
+        resp = chat._stream_chat("http://h", {}, on_text=text.append, on_reason=reason.append)
+    return "".join(reason), "".join(text), resp["choices"][0]["message"]["content"]
+
+
+def test_reasoning_field_goes_to_on_reason_not_the_answer():
+    reason, text, content = _collect({"reasoning": "hmm, "}, {"reasoning_content": "ok"},
+                                     {"content": "Answer."})
+    assert reason == "hmm, ok" and text == "Answer." and content == "Answer."
+
+
+@pytest.mark.parametrize("chunks", [
+    ["<think>plan it</think>\n\nAnswer."],
+    ["<th", "ink>plan", " it</th", "ink>", "\n\nAns", "wer."],
+    ["  <think>", "plan it", "</think>Answer."],
+])
+def test_think_tags_are_split_off_however_they_arrive(chunks):
+    reason, text, content = _collect(*({"content": c} for c in chunks))
+    assert reason.strip() == "plan it"
+    assert text.strip() == "Answer." and content.strip() == "Answer."
+
+
+def test_text_that_merely_mentions_think_is_untouched():
+    reason, text, content = _collect({"content": "<thi"}, {"content": "s is fine>"})
+    assert reason == "" and content == "<this is fine>"
+    reason, text, content = _collect({"content": "Use <think> tags"})
+    assert content == "Use <think> tags"
+
+
+def test_unfinished_thinking_stays_out_of_the_answer():
+    reason, text, content = _collect({"content": "<think>still going"})
+    assert reason == "still going" and not content
+
+
+def test_tool_calls_still_work_after_thinking():
+    reason, text, content = _collect(
+        {"content": "<think>read it</think>"},
+        {"content": '{"name": "read", "arguments": {"path": "a.py"}}'})
+    with mock.patch.object(chat, "_open", lambda u, p: _reason_stream(
+            {"content": "<think>read it</think>"},
+            {"content": '{"name": "read", "arguments": {"path": "a.py"}}'})):
+        resp = chat._stream_chat("http://h", {}, on_text=lambda t: None)
+    assert resp["_calls"][0][0] == "read" and reason == "read it"

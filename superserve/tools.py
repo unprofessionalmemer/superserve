@@ -263,13 +263,23 @@ def questions_in_text(text):
         num = _Q_NUMBERED.match(line)
         body = _plain(num.group(2) if num else line)
         bullet = _Q_BULLET.match(line)
+        lead = ""
+        if not num and not bullet and "?" in body and not body.endswith("?"):
+            # "...would you like? Here are a few options:" - the question ends mid-line
+            head, _, after = body.rpartition("?")
+            if len(after) < 60 and line.rstrip().rstrip("*").endswith(":") or not after.strip():
+                sentences = re.split(r"(?<=[.!?])\s+", head + "?")
+                lead, body = " ".join(sentences[:-1]), sentences[-1]
         if body.endswith("?") and (num or line.startswith(("#", "**")) or not bullet) \
                 and not (current and indent > current[0] and bullet):
-            current = (indent, {"question": body, "options": []})
+            if lead and not questions:
+                intro.append(lead)
+            current = (indent, {"question": body, "options": []}, bool(num))
             questions.append(current[1])
             outro = []
             continue
-        if current and (bullet or (num and indent > current[0])) and not outro:
+        if current and (bullet or (num and (indent > current[0] or not current[2]))) \
+                and not outro:
             label = _plain(_Q_CHECKBOX.sub("", _plain((bullet or num).group(
                 1 if bullet else 2))))
             label = _Q_CHECKBOX.sub("", label).strip()

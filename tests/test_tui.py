@@ -297,3 +297,104 @@ def test_question_dialog_escape_closes_and_model_is_told():
         assert "closed the questions" in tool_msg
         assert app.session.history[-1]["content"] == "Going with defaults."
     _run([_ask_reply(), _text_reply("Going with defaults.")], t)
+
+
+# ---- thinking shown in the chat ----
+
+class Delayed:
+    """A canned reply that waits before its first chunk, like a model thinking."""
+    def __init__(self, body, delay):
+        self.body, self.delay = body, delay
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    def __iter__(self):
+        time.sleep(self.delay)
+        yield from self.body.getvalue().splitlines(keepends=True)
+
+
+def test_thinking_shows_in_the_chat_then_goes_away():
+    async def t(pilot, app):
+        await _send(pilot, app, "hello")
+        await _until(pilot, lambda: app.query(tui.Thinking))
+        assert "thinking" in _plain(app.query_one(tui.Thinking))
+        await _until(pilot, lambda: not app.running)
+        await pilot.pause(0.3)
+        assert not app.query(tui.Thinking)  # no reasoning to keep: removed
+        assert "Hi" in app.query(Markdown).last().source
+    _run([Delayed(_text_reply("Hi."), 1.2)], t)
+
+
+def test_reasoning_streams_into_the_chat_and_folds_up():
+    reply = _sse({"choices": [{"delta": {"reasoning": "The user wants "}}]},
+                 {"choices": [{"delta": {"reasoning": "a greeting."}}]},
+                 {"choices": [{"delta": {"content": "Hello!"}}]})
+
+    async def t(pilot, app):
+        await _send(pilot, app, "hi")
+        await _until(pilot, lambda: not app.running)
+        await pilot.pause(0.3)
+        block = app.query_one(tui.Thinking)
+        text = _plain(block)
+        assert "thought for" in text and "greeting" not in text
+        await pilot.click(tui.Thinking)
+        await pilot.pause(0.1)
+        assert "The user wants a greeting." in _plain(block)
+        assert app.session.history[-1]["content"] == "Hello!"
+    _run([reply], t)
+
+
+# ---- code blocks ----
+
+CSS = "".join(f"  .b{i} {{ color: red; }}\n" for i in range(20))
+
+
+def test_split_code():
+    parts = tui.split_code("Here:\n```css\na {}\n```\nDone.\n```\nopen")
+    assert parts == [("md", "Here:\n"), ("code", "css", "a {}\n"), ("md", "Done.\n"),
+                     ("code", "", "open")]
+
+
+def test_long_code_is_folded_into_a_block_that_expands():
+    reply = _text_reply("Updated styles:\n\n``", "`css\n", CSS[:50], CSS[50:], "```\n\nDone.")
+
+    async def t(pilot, app):
+        await _send(pilot, app, "show me the css")
+        await _until(pilot, lambda: not app.running)
+        await pilot.pause(0.3)
+        block = app.query_one(tui.CodeBlock)
+        assert block.lang == "css" and block.code == CSS and not block.expanded
+        head = _plain(block)
+        assert "css · 20 lines" in head and ".b5" not in head
+        mds = [m.source for m in app.query(Markdown)]
+        assert any("Updated styles" in m for m in mds) and any("Done." in m for m in mds)
+        assert not any(".b5" in m for m in mds)
+        await pilot.click(tui.CodeBlock, offset=(4, 0))
+        await pilot.pause(0.1)
+        assert block.expanded and ".b5" in _plain(block)
+    _run([reply], t)
+
+
+def test_short_code_starts_open_and_copies():
+    async def t(pilot, app):
+        await _send(pilot, app, "how do I list files?")
+        await _until(pilot, lambda: not app.running)
+        await pilot.pause(0.3)
+        block = app.query_one(tui.CodeBlock)
+        assert block.expanded and "ls -la" in _plain(block)
+        copied = []
+        app.copy_to_clipboard = copied.append
+        await pilot.click(tui.CodeBlock, offset=(block._copy_at + 1, 0))
+        assert copied == ["ls -la\n"] and block.expanded
+    _run([_text_reply("Run:\n```bash\nls -la\n```")], t)
+
+
+def test_resumed_chat_folds_code_too():
+    hist = [{"role": "user", "content": "css?"},
+            {"role": "assistant", "content": "Here:\n```css\n" + CSS + "```"}]
+    async def t(pilot, app):
+        app._render_history(hist)
+        await pilot.pause(0.2)
+        assert not app.query_one(tui.CodeBlock).expanded
+    _run([], t)

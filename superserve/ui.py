@@ -251,6 +251,8 @@ class RichRenderer:
         self._since = 0.0
         self._live = None
         self._lock = threading.RLock()
+        self.reason = ""          # a thinking model's reasoning, while it thinks
+        self._reason_since = None
 
     # -- live region ---------------------------------------------------------
     def _render(self):
@@ -265,11 +267,30 @@ class RichRenderer:
                 parts.append(Padding(Text("\n".join(lines[-max_lines:])), (0, 0, 0, 2)))
             else:
                 parts.append(_markdown(self.pending))
-        if self._label is not None:
+        if self.reason.strip():
+            elapsed = time.monotonic() - self._reason_since
+            lines = self.reason.strip().splitlines()
+            t = Text(f"  ∴ thinking {int(elapsed)}s", style="dim")
+            if len(lines) > 6:
+                t.append("\n    …", style="dim italic")
+            for line in lines[-6:]:
+                t.append("\n    " + line, style="dim italic")
+            parts.append(t)
+        elif self._label is not None:
             elapsed = time.monotonic() - self._since
             if elapsed >= self.DELAY:
                 parts.append(Text(f"  ⋯ {self._label} {int(elapsed)}s", style="dim"))
         return Group(*parts)
+
+    def _end_reasoning(self):
+        """Replace the streamed reasoning with one line saying how long it took."""
+        if self.reason.strip():
+            seconds = time.monotonic() - self._reason_since
+            self.reason, self._reason_since = "", None
+            self._stop_live()
+            self.console.print(Text(f"  ∴ thought for {fmt_seconds(seconds)}", style="dim"))
+            self._printed_block = False
+        self.reason = ""
 
     def _ensure_live(self):
         if self._live is None:
@@ -304,10 +325,21 @@ class RichRenderer:
             self._label = label
             self._ensure_live()
 
+    def reasoning(self, frag):
+        if not frag:
+            return
+        with _drawing_guard(), self._lock:
+            if self._reason_since is None:
+                self._reason_since = time.monotonic()
+            self.reason += frag
+            self._ensure_live()
+
     def text(self, frag):
         if not frag:
             return
         with _drawing_guard(), self._lock:
+            if frag.strip():
+                self._end_reasoning()
             self._label = None
             self.pending += frag
             self.wrote_text = True
@@ -318,6 +350,7 @@ class RichRenderer:
         """Print everything pending and close the live region (e.g. before
         asking the user something)."""
         with _drawing_guard(), self._lock:
+            self._end_reasoning()
             self._label = None
             done, self.pending = self.pending, ""
             # Clear the live region first, then print: printing into a live

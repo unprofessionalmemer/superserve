@@ -267,3 +267,15 @@ def test_text_questions_are_left_alone_without_an_asker_or_twice():
     reply, history = _turn(lambda qs: [{"selected": ["React"], "own": ""}] * 2,
                            [_text(CALC), _text(CALC)])
     assert reply == CALC and sum(1 for m in history if m["role"] == "tool") == 1
+
+
+def test_question_that_ends_mid_line_with_numbered_options():
+    text = ("Sure, I can add some basic animations. What type of animations would you like "
+            "to add? Here are a few options:\n\n1. **Button Press Animation**: a slight shadow"
+            "\n2. **Fade In**: the display fades in\n3. **Shake**: on errors\n\nLet me know!")
+    intro, args = tools.questions_in_text(text)
+    assert intro == "Sure, I can add some basic animations."
+    q = args["questions"][0]
+    assert q["question"] == "What type of animations would you like to add?"
+    assert [o["label"] for o in q["options"]] == ["Button Press Animation", "Fade In", "Shake"]
+    assert q["options"][0]["description"] == "a slight shadow"

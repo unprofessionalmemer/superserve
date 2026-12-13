@@ -7,6 +7,8 @@ results back, and streams the final answer.
 """
 
 import json
+import os
+import re
 import sys
 import threading
 import time
@@ -53,6 +55,10 @@ def build_system(home=None, cwd=None):
         "Use tools when the user asks you to inspect or modify code, files, or the "
         "system. To change part of an existing file, use the edit tool rather than "
         "rewriting the whole file with write. "
+        "When the user asks for a change to their project, including follow-ups like "
+        "'add animations to it' or 'make it blue', make the change in the files "
+        "yourself with edit or write: never paste the new code into your reply for "
+        "the user to copy. Show code in a reply only when the user asks to see it. "
         "Before starting a task that could be done in quite different ways the user "
         "hasn't chosen between (which language, framework, library or database; "
         "what to include; where things go), call the ask_user tool first with one to "
@@ -230,6 +236,60 @@ class _ContentStreamer:
         self.held, self.mode = "", "live"
 
 
+class _ThinkSplitter:
+    """Separates a thinking model's reasoning from its answer when it arrives
+    inside the text as <think>...</think> at the start of a reply (Ollama sends
+    it this way for some models). feed() returns the answer part of a fragment
+    and passes reasoning to on_reason."""
+
+    OPEN, CLOSE = "<think>", "</think>"
+
+    def __init__(self, on_reason=None):
+        self.on_reason = on_reason
+        self.mode = "start"  # start -> think -> answer, or start -> answer
+        self.buf = ""
+
+    def _reason(self, text):
+        if text and self.on_reason:
+            self.on_reason(text)
+
+    def feed(self, frag):
+        if self.mode == "answer":
+            return frag
+        self.buf += frag
+        if self.mode == "start":
+            s = self.buf.lstrip()
+            if self.OPEN.startswith(s) and len(s) < len(self.OPEN):
+                return ""  # could still become <think>
+            if not s.startswith(self.OPEN):
+                self.mode, out, self.buf = "answer", self.buf, ""
+                return out
+            self.mode, self.buf = "think", s[len(self.OPEN):]
+        # inside <think>: pass reasoning on, keeping back a possible partial </think>
+        end = self.buf.find(self.CLOSE)
+        if end >= 0:
+            self._reason(self.buf[:end])
+            rest = self.buf[end + len(self.CLOSE):].lstrip("\n")
+            self.mode, self.buf = "answer", ""
+            return rest
+        keep = 0
+        for k in range(min(len(self.CLOSE) - 1, len(self.buf)), 0, -1):
+            if self.CLOSE.startswith(self.buf[-k:]):
+                keep = k
+                break
+        self._reason(self.buf[:len(self.buf) - keep])
+        self.buf = self.buf[len(self.buf) - keep:]
+        return ""
+
+    def finish(self):
+        """Text still held at the end of the reply."""
+        out, self.buf = self.buf, ""
+        if self.mode == "think":
+            self._reason(out)
+            return ""
+        return out
+
+
 class Cancel:
     """Lets another thread stop a reply in progress (the full-screen app runs
     the agent in a worker thread). trigger() also shuts the connection, so a
@@ -261,15 +321,18 @@ class Cancel:
             raise KeyboardInterrupt
 
 
-def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, cancel=None):
+def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, cancel=None,
+                 on_reason=None):
     """Send a streaming chat request; return a non-streaming-shaped response.
 
     Text is passed to on_text as it arrives (held back where it may be an
     inline tool call). Structured tool-call deltas are reassembled by index.
+    A thinking model's reasoning goes to on_reason, never into the answer.
     The returned dict has the same shape as a "stream": false response, with
     any inline tool calls already moved into message.tool_calls."""
     import time as _time
     streamer = _ContentStreamer(on_text, on_hold) if on_text else None
+    thinker = _ThinkSplitter(on_reason)
     content = []
     calls = {}
     stats = {"started": _time.monotonic(), "first": None, "chunks": 0,
@@ -294,6 +357,16 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
                     stats["timings"] = event.get("timings")
                 choices = event.get("choices") or [{}]
                 delta = choices[0].get("delta") or {}
+                reason = (delta.get("reasoning") or delta.get("reasoning_content")
+                          or delta.get("thinking"))
+                if reason:
+                    if stats["first"] is None:
+                        stats["first"] = _time.monotonic()
+                    stats["chunks"] += 1  # thinking tokens count towards the speed
+                    if on_reason:
+                        on_reason(reason)
+                if delta.get("content"):
+                    delta = dict(delta, content=thinker.feed(delta["content"]))
                 if delta.get("content") or delta.get("tool_calls"):
                     now = _time.monotonic()
                     if stats["first"] is None:
@@ -306,6 +379,9 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
             if cancel and cancel.is_set():
                 raise KeyboardInterrupt
             raise
+    tail = thinker.finish()
+    if tail:
+        _consume_delta({"content": tail}, content, calls, streamer, on_hold)
     stats["ended"] = _time.monotonic()
     if cancel:
         cancel.check()
@@ -716,9 +792,95 @@ class _Renderer:
             self.stream.flush()
 
 
+AUTO_PREFIX = "[SuperServe] "  # marks messages SuperServe added, not the user
+_ASKING = re.compile(r"^(how|what|why|where|when|which|who|is|are|does|do|explain|show|tell me|"
+                     r"give me|print|list)\b|\b(show me|explain|example|don't change|"
+                     r"do not change|without changing)\b", re.I)
+_FILE_NAME = re.compile(r"(?<![\w/.-])([\w./~-]*[\w-]\.[A-Za-z][\w]{0,7})(?![\w/-])")
+
+
+_PROMISE = re.compile(r"\b(I'll|I will|I'm going to|I am going to|let me|let's|we'll|we will|"
+                      r"here's what|here is what|here are the (changes|steps|updates)|"
+                      r"the following (changes|steps)|you can add|you could add|add the following)\b",
+                      re.I)
+
+
+def _unfinished_change(reply, history, second=False):
+    """A reminder for the model when the user asked for a change to their
+    project and the reply didn't make it, or None. Small models often answer
+    'add animations to it' by printing the updated file instead of editing
+    it, or with "Sure, I'll add an animation." or a list of steps, and stop.
+    A reply that asks the user something is left alone. The `second`
+    reminder includes the file, so the model has everything it needs."""
+    text = (reply or "").strip()
+    if not text or "?" in re.sub(r"```.*?(?:```|$)", " ", text, flags=re.S):
+        return None
+    target = _pasted_instead_of_editing(text, history)
+    pasted = target is not None
+    if not pasted and _PROMISE.search(text):
+        target = _project_file(text, history, need_code=False)
+    if not target:
+        return None
+    if second:
+        try:
+            with open(os.path.expanduser(target), encoding="utf-8") as f:
+                current = f.read()
+        except (OSError, UnicodeDecodeError):
+            current = None
+        shown = (f"\n\n{target} currently contains:\n```\n{current}```"
+                 if current is not None and len(current) < 12000 else "")
+        return (f"Still nothing has been changed. Don't explain or show code: reply with "
+                f"an edit tool call on {target} now (old_text copied exactly from the file, "
+                f"new_text with your change).{shown}")
+    if pasted:
+        return (f"You put the code in your reply instead of changing {target}. Make the "
+                "change yourself now: use the edit tool (or write for a new file). The "
+                "user shouldn't have to copy code. Then say briefly what you changed.")
+    return ("You said what you'd do, but nothing has been changed yet. Do it now: "
+            "read the files you need, then change them with the edit tool (or write "
+            "for a new file). Then say briefly what you changed.")
+
+
+def _pasted_instead_of_editing(reply, history):
+    """The file a reply shows new code for when the user asked for a change,
+    or None."""
+    return _project_file(reply, history, need_code=True)
+
+
+def _project_file(reply, history, need_code):
+    """An existing file the user's change request is about, or None: one named
+    in the request or the reply, or one the chat has been editing. None when
+    the user asked a question or to see code, or (with need_code) when the
+    reply has no real code block."""
+    blocks = re.findall(r"```[^\n]*\n(.*?)(?:```|$)", reply or "", re.S)
+    if need_code and not any(b.count("\n") >= 3 for b in blocks):
+        return None
+    users = [m for m in history if m.get("role") == "user"
+             and not str(m.get("content", "")).startswith(AUTO_PREFIX)]
+    asked = str(users[-1].get("content", "")).strip() if users else ""
+    if not asked or _ASKING.search(asked):
+        return None
+    outside = re.sub(r"```.*?(?:```|$)", " ", reply, flags=re.S)
+    for name in _FILE_NAME.findall(asked + " " + outside):
+        path = os.path.expanduser(name.strip("`*'\""))
+        if os.path.isfile(path):
+            return name
+    for m in reversed(history):  # or a file it has been working on
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if fn.get("name") in ("edit", "write"):
+                try:
+                    path = json.loads(fn.get("arguments") or "{}").get("path")
+                except (ValueError, AttributeError):
+                    path = None
+                if path and os.path.isfile(os.path.expanduser(path)):
+                    return path
+    return None
+
+
 def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None,
                ask=None, allowed_tools=None, delegate=None, guard=None, max_tokens=None,
-               seen_paths=()):
+               seen_paths=(), nudge_edits=False):
     """Run one full agent cycle: model -> (tool loop) -> final text.
 
     Streams the model's text to `out` (a _Renderer) as it is generated, and
@@ -745,7 +907,9 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     `guard(name, args)` may return an error text to refuse a call before it
     runs (helpers use it to stop blind overwrites). `max_tokens` caps each
     reply, so a model stuck repeating itself can't run on forever.
-    `seen_paths` are files whose contents the model has already been shown."""
+    `seen_paths` are files whose contents the model has already been shown.
+    With `nudge_edits`, a reply that pastes code for a file instead of
+    changing it gets one reminder to make the change with the tools."""
     seen = {_path_key(p) for p in seen_paths}
     extra = [delegate.definition()] if delegate is not None else []
     known = {d["function"]["name"] for d in tools.get_tool_definitions() + extra}
@@ -754,17 +918,20 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     on_text = out.text if out else None
     on_hold = (lambda: out.wait("preparing a tool call")) if out else None
     on_progress = getattr(out, "progress", None)
+    on_reason = getattr(out, "reasoning", None)
     on_stats = getattr(out, "stats", None)
     say = out.line if out else (lambda text: print(text, flush=True))
     turn = {}
     asked_in_text = False
+    changing = False  # an edit, write or helper run was tried this turn
+    nudged = 0  # reminders sent about a change that wasn't made
     for _ in range(MAX_AGENT_TURNS):
         if out:
             out.wait("thinking")
         response = _stream_chat(f"{host}/v1/chat/completions",
                                 _make_request(model, history, True, allowed=known, extra=extra,
                                               max_tokens=max_tokens),
-                                on_text, on_hold, on_progress, cancel)
+                                on_text, on_hold, on_progress, cancel, on_reason)
         turn = merge_stats(turn, response.get("_stats") or {})
         if stats is not None:
             stats.clear()
@@ -792,6 +959,15 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                 continue
             # No tool call: this is the final answer. Append assistant message.
             history.append({"role": "assistant", "content": content})
+            reminder = (_unfinished_change(content, history, second=nudged > 0)
+                        if nudge_edits and not changing and nudged < 2
+                        and {"edit", "write"} <= known else None)
+            if reminder:
+                nudged += 1
+                history.append({"role": "user", "content": AUTO_PREFIX + reminder})
+                if out:
+                    out.line("↻ reminding it to make the change in the files", "dim")
+                continue
             return content
 
         # Execute all tool calls found in this response, in order.
@@ -843,6 +1019,8 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                     out.tool_result(name, False, refusal)
                 history.append({"role": "tool", "tool_call_id": call_id, "content": refusal})
                 continue
+            if name in ("edit", "write") or (delegate is not None and name == delegate.name):
+                changing = True
             if delegate is not None and name == delegate.name:
                 if out:
                     out.wait("helpers working")
@@ -1208,7 +1386,7 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
             with ui.safe_interrupts():
                 reply = agent_turn(session.host, session.model, session.history,
                                    session.confirm, out, stats=turn_stats, ask=session.ask,
-                                   delegate=session.delegate)
+                                   delegate=session.delegate, nudge_edits=True)
                 out.end()
             runtime = model_runtime(session.host, session.model)
             line = ui.stats_line(turn_stats, runtime)
