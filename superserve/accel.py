@@ -4,8 +4,8 @@ parallel on a fast local model.
 Salvaged from the accelerated-generation pi extension and rebuilt for a
 single local GPU:
 
-  * The main chat keeps its model (qwen2.5-coder:14b by default). Helpers run
-    on a smaller, much faster model (qwen2.5-coder:7b) on a second Ollama
+  * The main chat keeps its model (ornith:9b by default). Helpers run
+    on a fast model (mimo-v2.6 by default) on a second Ollama
     server that can answer several requests at once.
   * An 8 GB GPU can't hold both models, so while helpers work the main model
     is unloaded, and the helper model is unloaded again when they finish.
@@ -34,7 +34,7 @@ from pathlib import Path
 # Profiles
 # ---------------------------------------------------------------------------
 
-DEFAULT_HELPER_MODEL = "qwen2.5-coder:7b"
+DEFAULT_HELPER_MODEL = "mimo-v2.6"
 
 PROFILES = {
     "regular": {

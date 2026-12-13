@@ -7,3 +7,17 @@ def isolated_dirs(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def no_capability_lookups(request, monkeypatch):
+    """Sessions ask Ollama whether a model reasons by itself; in tests, no
+    (unless the test is marked real_capabilities)."""
+    from superserve import chat
+    if "real_capabilities" in request.keywords:
+        return
+    monkeypatch.setattr(chat, "reasons_natively", lambda host, model: False)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_capabilities: ask the (mocked) server for real")

@@ -348,3 +348,35 @@ def test_problems_found_after_changes_go_back_to_the_model(tmp_path, monkeypatch
     assert reply == "Linked it."
     checks = [m["content"] for m in history if "found problems" in str(m.get("content", ""))]
     assert len(checks) == 1 and "style.css isn't used" in checks[0]
+
+
+def test_plan_prompt_only_for_models_that_dont_reason(monkeypatch):
+    thinkers = {"ornith:9b"}
+    monkeypatch.setattr(chat, "reasons_natively", lambda host, model: model in thinkers)
+    s = chat.ChatSession("ornith:9b", host="http://h")
+    assert "<think>" not in s.history[0]["content"]
+    s.model = "qwen2.5-coder:14b"  # /model switches: the prompt follows
+    assert "<think>" in s.history[0]["content"]
+    s.model = "ornith:9b"
+    assert "<think>" not in s.history[0]["content"]
+    # a system prompt given by the caller is left as it is
+    assert chat.ChatSession("qwen2.5-coder:14b", host="http://h", system="S").history[0]["content"] == "S"
+
+
+@pytest.mark.real_capabilities
+def test_reasons_natively_reads_capabilities(monkeypatch):
+    import io, json as _json
+    fresh = chat
+    monkeypatch.setattr(chat, "_REASONS", {})
+    real = chat.reasons_natively
+    caps = {"ornith:9b": ["completion", "tools", "thinking"], "qwen2.5-coder:14b": ["completion", "tools"]}
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        model = _json.loads(req.data)["model"]
+        calls.append(model)
+        return io.BytesIO(_json.dumps({"capabilities": caps[model]}).encode())
+    monkeypatch.setattr(fresh.urllib.request, "urlopen", fake_urlopen)
+    assert real("http://x", "ornith:9b") is True
+    assert real("http://x", "qwen2.5-coder:14b") is False
+    assert real("http://x", "ornith:9b") is True and calls == ["ornith:9b", "qwen2.5-coder:14b"]

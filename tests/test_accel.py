@@ -199,7 +199,7 @@ def test_tasks_run_in_parallel_up_to_the_profile_limit(tmp_path):
 
     def fake_open(url, payload):
         assert url == "http://helpers/v1/chat/completions"
-        assert payload["model"] == "qwen2.5-coder:7b"
+        assert payload["model"] == "mimo-v2.6"
         with counter:
             time.sleep(0.15)
         seen.append(_task_of(payload))
@@ -212,7 +212,7 @@ def test_tasks_run_in_parallel_up_to_the_profile_limit(tmp_path):
     assert ok and counter.peak == 2          # accelerated: 2 at a time
     assert sorted(set(seen)) == [f"Task: t{i}" for i in range(5)]
     assert "Helpers finished 5 of 5" in out and "result of Task: t4" in out
-    assert log == [("helpers", 2, ("qwen2.5-coder:7b",))]
+    assert log == [("helpers", 2, ("mimo-v2.6",))]
 
 
 def test_turbo_runs_four_at_a_time(tmp_path):

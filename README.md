@@ -113,7 +113,7 @@ The older command names (`start`, `stop`, `serve`, `stop-proxy`, `go`, `pull`,
 `superserve` opens the chat **full screen**:
 
 ```
- ✦ SuperServe   qwen2.5-coder:14b   ~/projects/app
+ ✦ SuperServe   ornith:9b   ~/projects/app
 ┌───────────────────────────────────────────────┬──────────────────────────────┐
 │ › why does the login test fail?               │ MODEL                        │
 │ ⏺ bash  pytest tests/test_login.py            │ runs on  ████████░░░░        │
@@ -276,12 +276,12 @@ declined rather than run unattended.
 
 | setting        | default             | meaning                                        |
 |----------------|---------------------|------------------------------------------------|
-| `model`        | `qwen2.5-coder:14b` | model for chat and ask (`superserve models use`) |
+| `model`        | `ornith:9b`         | model for chat and ask (`superserve models use`) |
 | `auto_approve` | `false`             | run commands and file changes without asking   |
 | `interface`    | `fullscreen`        | `fullscreen`, or `inline` to scroll in the terminal |
 | `context_length` | `16384`           | the model's context window in tokens (see below) |
 | `accel`        | `regular`           | accelerated generation for new chats: `regular`, `accelerated` or `turbo` |
-| `helper_model` | `qwen2.5-coder:7b`  | the fast model accelerated generation's helpers use |
+| `helper_model` | `mimo-v2.6`         | the model accelerated generation's helpers use |
 | `web`          | `true`              | let the agent search the internet and read pages |
 | `search_url`   | (empty)             | a SearXNG server for full web search          |
 | `think`        | `true`              | ask the model for a short plan, shown as its thinking |
@@ -290,8 +290,9 @@ declined rather than run unattended.
 
 Salvaged from the old *accelerated-generation* (accelgen) pi addon. With it
 on, the agent gets an `accelgen` tool that hands work to **helper agents**.
-Helpers run on the fast 7B model, several at a time, each in its own fresh
-context, while the main chat stays on the 14B.
+Helpers run on `mimo-v2.6` (the `helper_model` setting), a 9B model made for
+code and agent work, several at a time, each in its own fresh context, while
+the main chat stays on its own model.
 
 Turn it on with `/accel accelerated` (or `turbo`) in a chat, or **Ctrl+G** in
 full screen. Make it the default with `superserve config set accel accelerated`.
@@ -335,27 +336,32 @@ You write focused pytest tests. Read the module first...
 A project can keep helpers in `.superserve/agents/`. Those load only after
 `/accel project`, because their prompts come from the project's files.
 
-**How it fits on one GPU, and what it costs.** The 14B and 7B don't fit in an
-8 GB GPU together, and 14 GB of RAM can't keep both cached. So while helpers
-work, SuperServe unloads the 14B and runs the 7B on a second Ollama server
+**How it fits on one GPU, and what it costs.** The main model and the helper
+model don't fit in an 8 GB GPU together. So while helpers work, SuperServe
+unloads the main model and runs the helper model on a second Ollama server
 (port 11435) that answers several requests at once. When the helpers finish,
-the 7B is unloaded and the 14B loads again. Measured on an RTX 5060 laptop
-(8 GB):
+the helper model is unloaded and the main model loads again. Measured with
+mimo-v2.6 on an RTX 5060 laptop (8 GB):
 
 | | |
 |---|---|
-| 7B, 1 request          | 60 tok/s |
-| 7B, 2 at once × 8k     | 114 tok/s in total, all on the GPU |
-| 7B, 4 at once × 4k     | 209 tok/s in total, all on the GPU |
-| 14B, for comparison    | 7 tok/s (only about half fits on the GPU) |
-| starting the helpers   | about 10 s |
-| reloading the 14B after | 20–60 s |
+| 1 request              | 59 tok/s |
+| 2 at once × 8k         | 109 tok/s in total, 6.1 GB, all on the GPU |
+| 4 at once × 4k         | 208 tok/s in total, 6.2 GB, all on the GPU |
+| starting the helpers   | 10–16 s |
+| reloading the main model after | 10–60 s |
+
+mimo-v2.6 reasons before it answers, and that reasoning counts in these
+numbers, so a helper writes somewhat fewer words of answer per second than
+the figures suggest. The previous helper model, qwen2.5-coder:7b, measured
+60 / 114 / 209 tok/s; it still works (`superserve config set helper_model
+qwen2.5-coder:7b`).
 
 So a hand-off costs up to about a minute of model swapping. It pays off for
-work that splits into parts and would take the 14B several minutes. It doesn't
-pay off for a quick question.
+work that splits into parts and would take the main model several minutes. It
+doesn't pay off for a quick question.
 
-**Keeping 7B helpers on track.** A small model makes mistakes the 14B
+**Keeping helpers on track.** A small model makes mistakes a bigger one
 mostly doesn't: it edits code it imagined, says it's done when it isn't, stops
 halfway to ask, or writes the same thing until its context is full. Helpers
 guard against all of these:
@@ -375,8 +381,8 @@ guard against all of these:
   work (time spent waiting for your approval doesn't count)
 
 Measured with four different tasks (add docstrings, add a parameter, write
-and run tests, rename a function across files), each run 20 times with 7B
-helpers:
+and run tests, rename a function across files), each run 20 times with
+qwen2.5-coder:7b helpers (not yet repeated with mimo-v2.6):
 
 | | tasks done right | time per round | stuck rounds |
 |---|---|---|---|
@@ -418,27 +424,36 @@ also written to your user-level pi config at `~/.pi/agent/APPEND_SYSTEM.md`.
 
 ## Choosing a model
 
-SuperServe defaults to **`qwen2.5-coder:14b`** because it supports the **tool calls** that pi needs for agentic coding
-(`read`, `bash`, `edit`, `write`, etc.) and is large enough to follow instructions reliably.
+SuperServe defaults to **`ornith:9b`**, an open model made for agentic coding.
+It supports the **tool calls** the agent needs (`read`, `bash`, `edit`, `write`,
+`web_search`, …), reasons before it answers (shown as its thinking), and at
+5.6 GB fits entirely on an 8 GB graphics card.
+
+On the same four real tasks (answer a weather question, look up an answer
+online, write a Node calculator without `eval`, fix a bug so the tests pass),
+run through SuperServe on an RTX 5060 with 8 GB:
+
+| Model tag           | Size   | On an 8 GB GPU | Tasks passed | Time  |
+|---------------------|--------|----------------|--------------|-------|
+| `ornith:9b`         | 5.6 GB | fully on GPU   | 4 / 4        | 90 s  |
+| `mimo-v2.6`         | 6.6 GB | fully on GPU   | 3 / 4        | 120 s |
+| `qwen2.5-coder:14b` | 9.0 GB | 55% on GPU     | 2 / 4        | 238 s |
+
+mimo-v2.6 did the calculator correctly but saved it outside the folder it was
+working in. qwen2.5-coder:14b, the previous default, still works but is slower
+here because part of it runs on the CPU. Models that reason by themselves (Ollama
+lists them with the "thinking" capability) show their own reasoning; for the
+others, SuperServe asks for a short plan instead (the `think` setting).
 
 > ⚠️ **Why not deepseek-coder-v2:lite?**
-> `deepseek-coder-v2:lite` on Ollama ships with only `completion`/`insert` capabilities and **no tool support**.
-> pi's agentic coding depends on tools, so requests fail with `error: does not support tools`. A custom
-> tool template removes that error but the base weights are not tool-trained and emit malformed tool calls.
-> `qwen2.5-coder` is tool-capable out of the box and is an excellent fit for a coding agent.
+> `deepseek-coder-v2:lite` on Ollama ships with only `completion`/`insert` capabilities and **no tool support**,
+> so agent requests fail with `error: does not support tools`.
 
-| Model tag                | Size    | Tools | GPU fit (8GB VRAM)             |
-|--------------------------|---------|-------|--------------------------------|
-| `qwen2.5-coder:14b`      | ~9.0GB  | ✅    | partial, offloads to CPU (default) |
-| `qwen2.5-coder:7b`       | ~4.7GB  | ✅    | fully on GPU, faster           |
-| `deepseek-coder-v2:lite` | ~8.9GB  | ❌    | no pi agentic tool support     |
-| `deepseek-coder-v2:16b`  | ~9GB    | ⚠️    | tight / offloads heavily       |
-
-A smaller 7b model is available if you prefer speed over accuracy:
+To use another model:
 ```bash
-superserve models pull qwen2.5-coder:7b
-superserve models use qwen2.5-coder:7b      # default for chat and ask
-superserve pi install -m qwen2.5-coder:7b   # and for pi
+superserve models pull qwen2.5-coder:14b
+superserve models use qwen2.5-coder:14b      # default for chat and ask
+superserve pi install -m qwen2.5-coder:14b   # and for pi
 ```
 
 ## Context window

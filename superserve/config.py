@@ -12,7 +12,7 @@ import secrets
 import time
 from pathlib import Path
 
-DEFAULT_MODEL = "qwen2.5-coder:14b"
+DEFAULT_MODEL = "ornith:9b"
 
 # Known settings, their defaults, and a one-line description for `config show`.
 SETTINGS = {
@@ -23,7 +23,7 @@ SETTINGS = {
                               "and can be slower (restart the server to apply)"),
     "accel": ("regular", "accelerated generation for new chats: regular (off), accelerated "
                          "(2 helpers at once) or turbo (4 at once)"),
-    "helper_model": ("qwen2.5-coder:7b", "the fast model accelerated generation's helpers use"),
+    "helper_model": ("mimo-v2.6", "the model accelerated generation's helpers use"),
     "web": (True, "let the agent search the internet and read web pages"),
     "search_url": ("", "a SearXNG server for full web search, e.g. http://localhost:8888 "
                        "(empty: Stack Overflow, MDN, Wikipedia and DuckDuckGo answers)"),

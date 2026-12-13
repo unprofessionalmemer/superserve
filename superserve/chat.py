@@ -488,6 +488,28 @@ def merge_stats(total, step):
     return merged
 
 
+_REASONS = {}
+
+
+def reasons_natively(host, model):
+    """True if Ollama says the model thinks by itself ("thinking" capability),
+    so it needn't be asked for a plan in <think> tags. False if unknown; an
+    unreachable server is asked again after a minute."""
+    key = (host, model)
+    known, when = _REASONS.get(key, (None, 0.0))
+    if known is not None or time.time() - when < 60:
+        return bool(known)
+    try:
+        req = urllib.request.Request(f"{host}/api/show", json.dumps({"model": model}).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            caps = json.loads(resp.read().decode()).get("capabilities") or []
+        _REASONS[key] = ("thinking" in caps, 0.0)
+    except Exception:
+        _REASONS[key] = (None, time.time())
+    return bool(_REASONS[key][0])
+
+
 def model_runtime(host, model):
     """What Ollama reports about a loaded model: memory, GPU share, context
     window and when it unloads. None if it isn't loaded (or unreachable)."""
@@ -1447,16 +1469,19 @@ class ChatSession:
         if self.profile not in accel.PROFILES:
             self.profile = "regular"
         self.project_agents = False  # load .superserve/agents only when asked (/accel project)
-        self.model = model
+        self._model = model
         self.host = host
         self.cwd = cwd or os.getcwd()
+        # With our own prompt, the plan-as-thinking line follows the model:
+        # added for models that don't reason by themselves (see sync_system).
+        self._own_system = system is None
         if system is None:
             from . import config
             try:
-                think = bool(config.get("think"))
+                self._think = bool(config.get("think"))
             except Exception:
-                think = False
-            system = build_system(cwd=self.cwd, think=think)
+                self._think = False
+            system = build_system(cwd=self.cwd)
         self.system = system
         self.confirm = confirm or make_confirm(auto_approve)
         self.history = []
@@ -1469,12 +1494,24 @@ class ChatSession:
         self.id = config.new_session_id()
         self.sync_system()
 
+    @property
+    def model(self):
+        return self._model
+
+    @model.setter
+    def model(self, name):
+        self._model = name
+        self.sync_system()  # a thinking model doesn't need the plan prompt
+
     def sync_system(self):
-        """Keep the system prompt's note about helpers in step with the profile."""
+        """Keep the system prompt in step with the profile (the note about
+        helpers) and the model (the plan-as-thinking line)."""
         from . import accel
         if not self.history or self.history[0].get("role") != "system" or not self.system:
             return
         text = self.system
+        if self._own_system and self._think and not reasons_natively(self.host, self.model):
+            text += THINK_PROMPT
         if accel.is_active(self.profile):
             prof = accel.profile(self.profile)
             text += (
@@ -1951,4 +1988,5 @@ def ask_once(model, prompt, host=DEFAULT_HOST, system=None, auto_approve=False):
 
 
 if __name__ == "__main__":
-    chat_loop("qwen2.5-coder:14b")
+    from . import config
+    chat_loop(config.DEFAULT_MODEL)
