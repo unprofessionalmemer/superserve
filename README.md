@@ -33,8 +33,10 @@ executes the tool and reads the result.
 
 ## Install
 
-With npm, straight from GitHub (it sets up its own Python environment on
-first run):
+SuperServe isn't published on the npm registry: it installs straight from
+this GitHub repo, so you need access to the repo.
+
+From GitHub, using npm (it sets up its own Python environment on first run):
 
 ```bash
 npm install -g github:unprofessionalmemer/superserve
@@ -42,9 +44,9 @@ superserve setup       # once: download Ollama and a model, set up pi
 superserve             # chat with the agent in the current folder
 ```
 
-Run the same `npm install` again to update.
+Run the same command again to update.
 
-With pip:
+From GitHub, using pip:
 
 ```bash
 pip install git+ssh://git@github.com/unprofessionalmemer/superserve
