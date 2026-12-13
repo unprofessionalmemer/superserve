@@ -537,6 +537,8 @@ def _extract_tool_calls(response):
     # Inline JSON in content (Ollama quirk) — only if we found no structured calls.
     if not result and isinstance(message.get("content"), str):
         content = message["content"]
+        if _FAKE_RESULT.search(content):  # made-up tool output: not real, drop it
+            content = message["content"] = _FAKE_RESULT.sub("", content).strip()
         calls = _all_inline_tool_calls(content)
         prose = None
         if not calls:
@@ -879,7 +881,14 @@ _CLOSING = re.compile(r"let me know|if you (need|have|want|'d like)|feel free|ha
 
 
 _LOOKUP = re.compile(r"\b(search|look (it |that |this )?up|look for|check|fetch|browse|"
-                     r"find out|read|run)\b", re.I)
+                     r"find out|read|run|try (using|another|a different|again|that))\b", re.I)
+# An API key the model made up: running the command can only fail.
+_FAKE_KEY = re.compile(r"\b(YOUR|your)[_-]?(API|api)?[_-]?(KEY|key|TOKEN|token)\b|"
+                       r"<(api[_ -]?key|token|your[^>]*)>|\b(api_?key|appid|token)=(x{3,}|\.\.\.)",
+                       re.I)
+# Tool results a model sometimes writes into its own reply.
+_FAKE_RESULT = re.compile(r"<(tool_response|tool_result|tool_output|function_results?)>"
+                          r".*?(?:</\1>|$)", re.S | re.I)
 
 
 def _announces_next_step(reply):
@@ -1327,6 +1336,23 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                 ok, output = delegate.run(args, out, cancel)
                 if out:
                     out.tool_result(name, ok, output)
+                history.append({"role": "tool", "tool_call_id": call_id, "content": output})
+                continue
+            if name == "web_search":
+                asked = next((m.get("content") for m in reversed(history)
+                              if m.get("role") == "user"
+                              and not str(m.get("content")).startswith(AUTO_PREFIX)), "")
+                from . import web
+                query = web.weather_query(args.get("query"), asked)
+                if query != args.get("query"):
+                    args = dict(args, query=query)
+            fake_key = name == "bash" and _FAKE_KEY.search(str(args.get("command", "")))
+            if fake_key:
+                output = (f"Error: not run: {fake_key.group(0)!r} is a placeholder, not a real "
+                          "key. Use something that needs no key (web_search has weather), or "
+                          "ask the user for a key.")
+                if out:
+                    out.tool_result(name, False, output)
                 history.append({"role": "tool", "tool_call_id": call_id, "content": output})
                 continue
             if name == "web_fetch" and not _url_known(args.get("url"), history):

@@ -12,7 +12,6 @@ pieces that fit the model's context window.
 import gzip
 import html
 import json
-import os
 import re
 import urllib.error
 import urllib.parse
@@ -142,15 +141,38 @@ _WEATHER_CODES = {
 }
 
 
+_NOT_PLACES = re.compile(r"\b(api|apis|app|apps|data|service|services|website|site|code|json|"
+                         r"python|javascript|js|library|package|free|key|online|current|"
+                         r"live|real[- ]time|report|update|today|now)\b", re.I)
+
+
 def _weather_place(query):
-    """"current weather in frankfurt, germany" -> ("frankfurt", "germany")."""
+    """"current weather in frankfurt, germany" -> ("frankfurt", "germany").
+    Only a place named after in/for/at/near counts, so "current weather API"
+    doesn't become Apia, Samoa."""
     m = re.search(r"\b(?:in|for|at|near)\s+(.+)$", query, re.I)
-    place = m.group(1) if m else _WEATHER.sub(" ", query)
+    if not m:
+        return ("", "")
+    place = m.group(1)
     place = re.sub(r"\b(today|tonight|tomorrow|now|right now|currently|current|this week|"
                    r"weather|forecast|the|like|is|what's|what is|\?)\b", " ", place, flags=re.I)
     place = re.sub(r"[?!.]", " ", place)
     parts = [" ".join(p.split()) for p in place.split(",") if p.strip()]
-    return (parts[0], parts[-1] if len(parts) > 1 else "") if parts else ("", "")
+    if not parts or _NOT_PLACES.search(parts[0]) and not _NOT_PLACES.sub("", parts[0]).strip():
+        return ("", "")
+    return (parts[0], parts[-1] if len(parts) > 1 else "")
+
+
+def weather_query(query, user_text):
+    """A weather search without a place ("current weather API") gets the
+    place from the user's question ("what's the weather in paris")."""
+    query = str(query or "")
+    if not _WEATHER.search(query) or _weather_place(query)[0]:
+        return query
+    city, region = _weather_place(str(user_text or ""))
+    if not city or not _WEATHER.search(str(user_text or "")):
+        return query
+    return f"{query} in {city}" + (f", {region}" if region else "")
 
 
 def _weather(query):

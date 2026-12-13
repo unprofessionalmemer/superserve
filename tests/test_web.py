@@ -234,3 +234,51 @@ def test_an_announced_lookup_that_stops_is_carried_on():
     msg = chat._unfinished_change("I need to search the internet for that. Let's do that.", history)
     assert "call web_search" in msg
     assert chat._unfinished_change("It's sunny in Paris.", history) is None
+
+
+@pytest.mark.parametrize("query,user,expected", [
+    ("current weather API", "what's the weather in paris", "current weather API in paris"),
+    ("weather in Lyon", "what's the weather in paris", "weather in Lyon"),
+    ("current weather API", "how do I call a weather API?", "current weather API"),
+    ("javascript map", "what's the weather in paris", "javascript map"),
+])
+def test_weather_search_takes_the_place_from_the_question(query, user, expected):
+    assert web.weather_query(query, user) == expected
+    assert web._weather_place("current weather API") == ("", "")
+
+
+def test_search_without_a_place_uses_the_users_place():
+    replies = [_sse("web_search", {"query": "current weather API"}), _text("Rainy, 7°C.")]
+    history = [{"role": "user", "content": "what's the weather in paris"}]
+    seen = []
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)), \
+         mock.patch.object(web, "search_text", lambda a, *r: seen.append(a["query"]) or "results"):
+        chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True)
+    assert seen == ["current weather API in paris"]
+
+
+def test_a_made_up_api_key_isnt_run():
+    cmd = "curl 'https://api.openweathermap.org/data/2.5/weather?q=Paris&appid=your_api_key'"
+    replies = [_sse("bash", {"command": cmd}), _text("ok")]
+    history = [{"role": "user", "content": "what's the weather in paris"}]
+    asked = []
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        chat.agent_turn("http://h", "m", history, confirm=lambda n, a: asked.append(n) or True)
+    assert asked == []  # nothing to approve: it never runs
+    out = [m["content"] for m in history if m["role"] == "tool"][0]
+    assert "'your_api_key' is a placeholder" in out
+    assert not chat._FAKE_KEY.search("curl wttr.in/paris")
+    assert not chat._FAKE_KEY.search("curl -H \"Authorization: Bearer $API_KEY\" x")
+
+
+def test_tool_output_written_into_a_reply_is_dropped_and_it_carries_on():
+    fake = ("It seems there was an issue with the API key. Let's try using a different "
+            "weather API or service.\n\n<tool_response>\nResults for 'current weather API':\n1. ...")
+    replies = [_text(fake), _sse("web_search", {"query": "weather in paris"}), _text("Rainy, 7°C.")]
+    history = [{"role": "user", "content": "what's the weather in paris"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)), \
+         mock.patch.object(web, "search_text", lambda a, *r: "results"):
+        reply = chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True,
+                                nudge_edits=True)
+    assert reply == "Rainy, 7°C."
+    assert not any("<tool_response>" in str(m.get("content")) for m in history)
