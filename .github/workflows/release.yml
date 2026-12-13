@@ -1,28 +1,20 @@
 name: release
 
-# Push a tag like v0.2.0 to publish that version to npm.
-# Needs an NPM_TOKEN repository secret (an npm "automation" token).
+# Push a tag like v0.2.1 to make a GitHub release of that version.
+# (SuperServe is installed straight from GitHub, not published to npm.)
 on:
   push:
     tags: ["v*"]
 
 jobs:
-  publish:
+  release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          registry-url: https://registry.npmjs.org
       - name: Tag matches package.json
         run: test "${GITHUB_REF_NAME#v}" = "$(node -p "require('./package.json').version")"
-      - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

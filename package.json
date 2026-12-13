@@ -39,5 +39,6 @@
   ],
   "scripts": {
     "test": "python3 -m pytest -q tests"
-  }
+  },
+  "private": true
 }

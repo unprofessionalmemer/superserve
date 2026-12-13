@@ -33,25 +33,28 @@ executes the tool and reads the result.
 
 ## Install
 
-With npm (it sets up its own Python environment on first run):
+With npm, straight from GitHub (it sets up its own Python environment on
+first run):
 
 ```bash
-npm install -g superserve
+npm install -g github:unprofessionalmemer/superserve
 superserve setup       # once: download Ollama and a model, set up pi
 superserve             # chat with the agent in the current folder
 ```
 
+Run the same `npm install` again to update.
+
 With pip:
 
 ```bash
-pip install git+https://github.com/unprofessionalmemer/superserve
+pip install git+ssh://git@github.com/unprofessionalmemer/superserve
 superserve setup
 ```
 
 From source:
 
 ```bash
-git clone https://github.com/unprofessionalmemer/superserve ~/.SuperServe
+git clone git@github.com:unprofessionalmemer/superserve.git ~/.SuperServe
 cd ~/.SuperServe && ./install.sh
 ```
 
