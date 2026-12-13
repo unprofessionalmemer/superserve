@@ -317,3 +317,98 @@ def test_reading_announced_after_sure_is_carried_on():
 def test_the_prompt_knows_the_date():
     import datetime
     assert str(datetime.date.today().year) in chat.build_system(home="/h", cwd="/h")
+
+
+def _think_only(reason, content=""):
+    events = [{"choices": [{"delta": {"reasoning": reason}}]}]
+    if content:
+        events.append({"choices": [{"delta": {"content": content}}]})
+    return io.BytesIO(("".join("data: " + json.dumps(e) + "\n\n" for e in events)
+                       + "data: [DONE]\n\n").encode())
+
+
+def test_an_empty_reply_after_thinking_is_asked_again():
+    replies = [_think_only("I should fix the layout."), _text("Fixed the layout.")]
+    history = [{"role": "user", "content": "the numbers are disorganized"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        reply = chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True)
+    assert reply == "Fixed the layout."
+    assert any("Your last reply was empty" in str(m["content"]) for m in history)
+    assert not any(m["role"] == "assistant" and m.get("content") == "" for m in history)
+
+
+def test_it_gives_up_after_two_empty_replies():
+    replies = [_think_only("hmm"), _think_only("hmm"), _think_only("hmm")]
+    lines = []
+
+    class Out:
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+        def line(self, t, style=None):
+            lines.append(t)
+    history = [{"role": "user", "content": "do it"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        assert chat.agent_turn("http://h", "m", history, out=Out(), confirm=lambda n, a: True) == ""
+    assert "the model stopped without replying" in lines and not replies
+
+
+def test_a_tool_call_left_in_the_thinking_is_used():
+    thought = ('The 0 button spans two columns. I will edit it.\n<tool_call>\n'
+               '{"name": "web_search", "arguments": {"query": "css grid calculator"}}\n</tool_call>')
+    replies = [_think_only(thought), _text("done")]
+    history = [{"role": "user", "content": "look it up"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)), \
+         mock.patch.object(web, "search_text", lambda a, *r: "results"):
+        assert chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True) == "done"
+    call = [m for m in history if m.get("tool_calls")][0]["tool_calls"][0]["function"]
+    assert call["name"] == "web_search" and json.loads(call["arguments"]) == {"query": "css grid calculator"}
+
+
+def test_plans_in_thinking_are_not_run():
+    assert chat._calls_in_reasoning('I could call {"name": "bash"} maybe, or edit the file.') == []
+
+
+def _cut_off(text=""):
+    events = [{"choices": [{"delta": {"content": text}}]},
+              {"choices": [{"delta": {}, "finish_reason": "length"}]}]
+    return io.BytesIO(("".join("data: " + json.dumps(e) + "\n\n" for e in events)
+                       + "data: [DONE]\n\n").encode())
+
+
+def test_a_full_context_window_makes_room_and_tries_again():
+    page = "word " * 2000
+    history = [{"role": "user", "content": "find the olympics results"},
+               {"role": "assistant", "content": None, "tool_calls": [
+                   {"id": "c", "type": "function", "function": {"name": "web_fetch", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "c", "content": page},
+               {"role": "assistant", "content": "Norway won."},
+               {"role": "user", "content": "now make a calculator"},
+               {"role": "assistant", "content": "ok"},
+               {"role": "user", "content": "add animations"}]
+    replies = [_cut_off(), _text("Added animations.")]
+    lines = []
+
+    class Out:
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+        def line(self, t, style=None):
+            lines.append(t)
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        reply = chat.agent_turn("http://h", "m", history, out=Out(), confirm=lambda n, a: True)
+    assert reply == "Added animations."
+    assert len(history[2]["content"]) < 600 and "more characters left out" in history[2]["content"]
+    assert any("filled the model's context window" in t and "trying again" in t for t in lines)
+
+
+def test_nothing_to_shorten_says_to_start_a_new_chat():
+    lines = []
+
+    class Out:
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+        def line(self, t, style=None):
+            lines.append(t)
+    with mock.patch.object(chat, "_open", lambda u, p: _cut_off("Here is")):
+        reply = chat.agent_turn("http://h", "m", [{"role": "user", "content": "hi"}], out=Out(),
+                                confirm=lambda n, a: True)
+    assert reply == "Here is" and any("Ctrl+L" in t for t in lines)

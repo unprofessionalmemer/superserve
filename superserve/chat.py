@@ -356,7 +356,13 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
     any inline tool calls already moved into message.tool_calls."""
     import time as _time
     streamer = _ContentStreamer(on_text, on_hold) if on_text else None
-    thinker = _ThinkSplitter(on_reason)
+    reasoning = []
+
+    def keep_reason(text):
+        reasoning.append(text)
+        if on_reason:
+            on_reason(text)
+    thinker = _ThinkSplitter(keep_reason)
     content = []
     calls = {}
     stats = {"started": _time.monotonic(), "first": None, "chunks": 0,
@@ -380,6 +386,8 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
                     stats["usage"] = event["usage"]
                     stats["timings"] = event.get("timings")
                 choices = event.get("choices") or [{}]
+                if choices[0].get("finish_reason"):
+                    stats["finish"] = choices[0]["finish_reason"]
                 delta = choices[0].get("delta") or {}
                 reason = (delta.get("reasoning") or delta.get("reasoning_content")
                           or delta.get("thinking"))
@@ -387,8 +395,7 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
                     if stats["first"] is None:
                         stats["first"] = _time.monotonic()
                     stats["chunks"] += 1  # thinking tokens count towards the speed
-                    if on_reason:
-                        on_reason(reason)
+                    keep_reason(reason)
                 if delta.get("content"):
                     delta = dict(delta, content=thinker.feed(delta["content"]))
                 if delta.get("content") or delta.get("tool_calls"):
@@ -409,7 +416,68 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
     stats["ended"] = _time.monotonic()
     if cancel:
         cancel.check()
-    return _finish_response(content, calls, streamer, stats)
+    response = _finish_response(content, calls, streamer, stats)
+    message = response["choices"][0]["message"]
+    if not response["_calls"] and not (message.get("content") or "").strip() and reasoning:
+        # A thinking model sometimes writes its tool call at the end of its
+        # thinking and then replies with nothing: use that call.
+        found = _calls_in_reasoning("".join(reasoning))
+        if found:
+            message["content"] = None
+            message["tool_calls"] = [{"id": i, "type": "function",
+                                      "function": {"name": n, "arguments": json.dumps(a)}}
+                                     for n, a, i in found]
+            response["_calls"] = found
+    response["_reasoned"] = bool(reasoning)
+    response["_finish"] = stats.get("finish")
+    return response
+
+
+def _make_room(history, keep=4, longer_than=1200):
+    """Shorten old tool output (pages, files, command output) that a long
+    chat no longer needs in full, so the model has room to reply. The last
+    `keep` messages are left alone. Returns the characters saved."""
+    saved = 0
+    for m in history[:-keep] if keep else history:
+        text = m.get("content")
+        if m.get("role") == "tool" and isinstance(text, str) and len(text) > longer_than \
+                and not text.endswith(_SHORTENED):
+            head = text[:400].rstrip()
+            m["content"] = (f"{head}\n[… {len(text) - len(head):,} more characters left out "
+                            f"to save room; run the tool again if you need them]" + _SHORTENED)
+            saved += len(text) - len(m["content"])
+    return saved
+
+
+_SHORTENED = "\u200b"  # marks output already shortened
+
+
+_TOOL_CALL_TAG = re.compile(r"<tool_call>\s*(\{.*?\})\s*(?:</tool_call>|$)", re.S)
+
+
+def _calls_in_reasoning(text):
+    """Tool calls written plainly at the end of a model's thinking:
+    <tool_call>{"name": ..., "arguments": ...}</tool_call>, or a tag like
+    <web_search query="...">. [(name, args, id)]"""
+    tail = text[-4000:]
+    found = []
+    for raw in _TOOL_CALL_TAG.findall(tail):
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        args = d.get("arguments", d.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                continue
+        if isinstance(d.get("name"), str) and isinstance(args, dict):
+            found.append((d["name"], args, _new_call_id()))
+    if not found:
+        for name, args_json in _tag_tool_calls(tail)[0]:
+            found.append((name, json.loads(args_json), _new_call_id()))
+    return found
 
 
 def _consume_delta(delta, content, calls, streamer, on_hold):
@@ -1263,6 +1331,8 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     turn = {}
     asked_in_text = False
     nudged = 0   # times it was told to carry on
+    empty = 0    # empty replies (thinking only) it was asked to redo
+    cut_off = False  # a reply was cut off by a full context window
     stalled = 0  # of those, in a row without it doing anything
     applied = 0  # replies whose code blocks and commands SuperServe carried out
     ran = set()  # commands carried out from replies: never twice in a turn
@@ -1282,8 +1352,32 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
         if on_stats:
             on_stats(turn)
         calls = response["_calls"]
+        if response.get("_finish") == "length" and not max_tokens and not cut_off:
+            # The conversation filled the context window mid-reply.
+            cut_off = True
+            saved = _make_room(history)
+            if out:
+                out.line("the conversation filled the model's context window, so the reply "
+                         "was cut off" + (": made room, trying again" if saved else
+                                          ". Start a new chat (Ctrl+L) to go on"), "dim")
+            if saved:
+                continue
+            return response["choices"][0]["message"].get("content") or ""
         if not calls:
             content = response["choices"][0]["message"].get("content") or ""
+            if not content.strip() and (response.get("_reasoned") or nudged):
+                # It thought (or was told to carry on) and then said nothing.
+                if empty < 2:
+                    empty += 1
+                    history.append({"role": "user", "content": AUTO_PREFIX + (
+                        "Your last reply was empty: you only thought. Reply now: make "
+                        "the tool call you planned, or give your answer.")})
+                    if out:
+                        out.line("↻ the reply was empty: asking again", "dim")
+                    continue
+                if out:
+                    out.line("the model stopped without replying", "dim")
+                return ""
             # Questions written out as text instead of an ask_user call: ask
             # them properly (once per turn), then let the model carry on.
             found = (tools.questions_in_text(content)

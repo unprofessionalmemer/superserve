@@ -71,7 +71,7 @@ def test_load_by_prefix_and_ambiguity():
 
 
 def test_context_length_parsing():
-    assert config.get("context_length") == 16384
+    assert config.get("context_length") == 49152
     assert config.set_value("context_length", "8192") == 8192
     assert config.set_value("context_length", "32k") == 32768
     assert config.set_value("context_length", "16,384") == 16384

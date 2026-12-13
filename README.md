@@ -279,7 +279,7 @@ declined rather than run unattended.
 | `model`        | `ornith:9b`         | model for chat and ask (`superserve models use`) |
 | `auto_approve` | `false`             | run commands and file changes without asking   |
 | `interface`    | `fullscreen`        | `fullscreen`, or `inline` to scroll in the terminal |
-| `context_length` | `16384`           | the model's context window in tokens (see below) |
+| `context_length` | `49152`           | the model's context window in tokens (see below) |
 | `accel`        | `regular`           | accelerated generation for new chats: `regular`, `accelerated` or `turbo` |
 | `helper_model` | `mimo-v2.6`         | the model accelerated generation's helpers use |
 | `web`          | `true`              | let the agent search the internet and read pages |
@@ -464,11 +464,29 @@ conversation, and every file or command output the agent has looked at. When
 it is full, Ollama silently drops the oldest part, and the model forgets the
 start of the chat.
 
-Ollama's default is only 4,096 tokens, although these models support 32,768.
-SuperServe starts Ollama with **16,384** instead. The full-screen chat's
-context meter shows how much is in use. A bigger window needs more memory, so
-more of the model may spill from the GPU to the CPU, which is slower.
-Measured on this machine (8 GB GPU):
+Ollama's default is only 4,096 tokens. SuperServe starts Ollama with
+**49,152** instead, the largest window that keeps ornith:9b entirely on an
+8 GB GPU. A model that reasons before it answers (like ornith) needs
+the room: its thinking and its reply share the window with the conversation.
+The full-screen chat's context meter shows how much is in use. A bigger window
+needs more memory, so more of the model may spill from the GPU to the CPU,
+which is slower. Measured on this machine (8 GB GPU):
+
+| window  | ornith:9b memory | on GPU |
+|---------|------------------|--------|
+| 16,384  | 5.8 GB           | 100%   |
+| 32,768  | 6.3 GB           | 100%   |
+| 40,960  | 6.6 GB           | 100%   |
+| 49,152  | 6.9 GB           | 100%   |
+| 57,344  | 7.8 GB           | 88%    |
+| 65,536  | 8.3 GB           | 82%    |
+| 131,072 | 11.1 GB          | 61%    |
+
+When a reply is cut off because the window is full, SuperServe shortens old
+tool output in the chat (pages, files, command output) and tries once more; if
+there's nothing left to shorten, it tells you to start a new chat (Ctrl+L).
+
+The previous default model, for comparison:
 
 | window | 14b speed | 14b on GPU | 7b speed | 7b on GPU |
 |--------|-----------|------------|----------|-----------|

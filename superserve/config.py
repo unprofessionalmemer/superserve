@@ -19,7 +19,7 @@ SETTINGS = {
     "model": (DEFAULT_MODEL, "model used by chat and ask when -m is not given"),
     "auto_approve": (False, "run commands and file changes without asking"),
     "interface": ("fullscreen", "chat look: fullscreen, or inline (scrolls in the terminal)"),
-    "context_length": (16384, "tokens the model can keep in view; more uses more memory "
+    "context_length": (49152, "tokens the model can keep in view; more uses more memory "
                               "and can be slower (restart the server to apply)"),
     "accel": ("regular", "accelerated generation for new chats: regular (off), accelerated "
                          "(2 helpers at once) or turbo (4 at once)"),

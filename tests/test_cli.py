@@ -170,4 +170,4 @@ def test_doctor_flags_context_mismatch(monkeypatch):
         cli._context_row(ui, t, running=True)
     Console(file=buf, width=150).print(t)
     out = buf.getvalue()
-    assert "4,096 tokens, setting is 16,384" in out and "superserve down" in out
+    assert "4,096 tokens, setting is 49,152" in out and "superserve down" in out
