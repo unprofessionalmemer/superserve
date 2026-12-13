@@ -129,6 +129,83 @@ def _duckduckgo_answer(query):
     return out
 
 
+_WEATHER = re.compile(r"\b(weather|forecast|temperature|rain(ing)?|snow(ing)?|sunny|"
+                      r"how (hot|cold|warm)|humidity|wind)\b", re.I)
+_WEATHER_CODES = {
+    0: "clear sky", 1: "mainly clear", 2: "partly cloudy", 3: "overcast", 45: "fog",
+    48: "freezing fog", 51: "light drizzle", 53: "drizzle", 55: "heavy drizzle",
+    56: "freezing drizzle", 57: "freezing drizzle", 61: "light rain", 63: "rain",
+    65: "heavy rain", 66: "freezing rain", 67: "freezing rain", 71: "light snow",
+    73: "snow", 75: "heavy snow", 77: "snow grains", 80: "rain showers", 81: "rain showers",
+    82: "violent rain showers", 85: "snow showers", 86: "heavy snow showers",
+    95: "thunderstorm", 96: "thunderstorm with hail", 99: "thunderstorm with heavy hail",
+}
+
+
+def _weather_place(query):
+    """"current weather in frankfurt, germany" -> ("frankfurt", "germany")."""
+    m = re.search(r"\b(?:in|for|at|near)\s+(.+)$", query, re.I)
+    place = m.group(1) if m else _WEATHER.sub(" ", query)
+    place = re.sub(r"\b(today|tonight|tomorrow|now|right now|currently|current|this week|"
+                   r"weather|forecast|the|like|is|what's|what is|\?)\b", " ", place, flags=re.I)
+    place = re.sub(r"[?!.]", " ", place)
+    parts = [" ".join(p.split()) for p in place.split(",") if p.strip()]
+    return (parts[0], parts[-1] if len(parts) > 1 else "") if parts else ("", "")
+
+
+def _weather(query):
+    """Current weather and a 3-day forecast from Open-Meteo (free, no key)."""
+    if not _WEATHER.search(query):
+        return []
+    city, region = _weather_place(query)
+    if not city:
+        return []
+    q = urllib.parse.urlencode({"name": city, "count": 5, "language": "en", "format": "json"})
+    places = _get_json(f"https://geocoding-api.open-meteo.com/v1/search?{q}").get("results") or []
+    if region:
+        wanted = region.lower()
+        places.sort(key=lambda p: not any(wanted in str(p.get(k, "")).lower()
+                                          for k in ("country", "admin1", "country_code")))
+    if not places:
+        return []
+    p = places[0]
+    q = urllib.parse.urlencode({
+        "latitude": p["latitude"], "longitude": p["longitude"], "timezone": "auto",
+        "forecast_days": 3,
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,"
+                   "weather_code,wind_speed_10m",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,"
+                 "precipitation_probability_max"})
+    data = _get_json(f"https://api.open-meteo.com/v1/forecast?{q}")
+    cur, day = data.get("current") or {}, data.get("daily") or {}
+    name = ", ".join(x for x in (p.get("name"), p.get("admin1"), p.get("country")) if x)
+    text = (f"Now ({cur.get('time', '').replace('T', ' ')} local time): "
+            f"{_WEATHER_CODES.get(cur.get('weather_code'), 'unknown')}, "
+            f"{cur.get('temperature_2m')}°C (feels like {cur.get('apparent_temperature')}°C), "
+            f"humidity {cur.get('relative_humidity_2m')}%, wind {cur.get('wind_speed_10m')} km/h, "
+            f"precipitation {cur.get('precipitation')} mm.")
+    for i, date in enumerate(day.get("time", [])[:3]):
+        text += (f" {date}: {_WEATHER_CODES.get(day['weather_code'][i], '?')}, "
+                 f"{day['temperature_2m_min'][i]}–{day['temperature_2m_max'][i]}°C, "
+                 f"{day['precipitation_probability_max'][i]}% chance of rain.")
+    return [{"title": f"Weather in {name} (Open-Meteo)",
+             "url": f"https://open-meteo.com/en/docs#latitude={p['latitude']}&longitude={p['longitude']}",
+             "snippet": text, "full": True}]
+
+
+_STOPWORDS = set("""the a an in on at for of to and or is are was what's what how do does
+with from by it this that my your me i you can get using use""".split())
+
+
+def _relevance(result, words):
+    """Share of the query's words found in a result's title and snippet."""
+    if not words:
+        return 1.0
+    text = (result["title"] + " " + result["snippet"]).lower()
+    # Word stems, so "germany" matches "German" and "arrays" matches "array".
+    return sum(1 for w in words if w[:max(4, len(w) - 2)] in text) / len(words)
+
+
 def _searxng(base, query):
     q = urllib.parse.urlencode({"q": query, "format": "json"})
     data = _get_json(f"{base.rstrip('/')}/search?{q}")
@@ -155,7 +232,7 @@ def search(query, search_url=None, brave_key=None):
         return _searxng(search_url, query)[:MAX_RESULTS]
     if brave_key:
         return _brave(brave_key, query)[:MAX_RESULTS]
-    sources = [_stackoverflow, _mdn, _wikipedia, _duckduckgo_answer]
+    sources = [_weather, _stackoverflow, _mdn, _wikipedia, _duckduckgo_answer]
     with ThreadPoolExecutor(len(sources)) as pool:
         futures = [pool.submit(f, query) for f in sources]
     results, errors = [], []
@@ -171,9 +248,26 @@ def search(query, search_url=None, brave_key=None):
             if i < len(r) and r[i]["url"] and r[i]["url"] not in seen:
                 seen.add(r[i]["url"])
                 merged.append(r[i])
-    if not merged and errors and len(errors) == len(sources):
+    tried = len(sources) - (0 if _WEATHER.search(query) else 1)  # weather only runs for weather
+    if not merged and errors and len(errors) >= tried:
         raise WebError("no search source could be reached: " + "; ".join(errors[:2]))
+    # Best matches first; ones sharing hardly any words with the query go last.
+    words = [w for w in re.findall(r"[a-z0-9][a-z0-9+#.-]*", query.lower())
+             if w not in _STOPWORDS and len(w) > 1]
+    order = {id(r): i for i, r in enumerate(merged)}
+    score = {id(r): round(_relevance(r, words), 1) for r in merged}
+    merged.sort(key=lambda r: (-(r.get("full") is True), -score[id(r)], order[id(r)]))
+    good = [r for r in merged if score[id(r)] >= 0.3 or r.get("full")]
+    if len(good) >= 3:
+        merged = good  # enough real matches: drop the ones that only share a word
     return merged[:MAX_RESULTS]
+
+
+FREE_SOURCES_NOTE = ("(Searched Stack Overflow, MDN, Wikipedia, DuckDuckGo instant answers and "
+                     "Open-Meteo weather. These have documentation, programming answers, "
+                     "encyclopedia articles and weather, but no news, prices or other live "
+                     "information; full web search isn't set up. If the answer isn't here, "
+                     "say so plainly.)")
 
 
 def search_text(args, search_url=None, brave_key=None):
@@ -185,12 +279,16 @@ def search_text(args, search_url=None, brave_key=None):
         return f"Error: {e}"
     if not results:
         return (f"No results for {query!r}. Try other words, or read a page you know "
-                "the address of with web_fetch.")
+                "the address of with web_fetch."
+                + ("\n" + FREE_SOURCES_NOTE if not search_url and not brave_key else ""))
     lines = [f"Results for {query!r}:"]
     for n, r in enumerate(results, 1):
-        snippet = " ".join(r["snippet"].split())[:240]
+        snippet = " ".join(r["snippet"].split())
+        snippet = snippet if r.get("full") else snippet[:240]
         lines.append(f"{n}. {r['title']}\n   {r['url']}\n   {snippet}")
     lines.append("Read a result with web_fetch (its url).")
+    if not search_url and not brave_key:
+        lines.append(FREE_SOURCES_NOTE)
     return "\n".join(lines)
 
 

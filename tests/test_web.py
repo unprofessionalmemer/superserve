@@ -149,3 +149,51 @@ def test_ask_first_covers_unknown_pages():
 def test_thinking_prompt():
     assert "<think>" in chat.build_system(home="/h", cwd="/h", think=True)
     assert "<think>" not in chat.build_system(home="/h", cwd="/h")
+
+
+GEO = {"results": [
+    {"name": "Frankfurt (Oder)", "admin1": "Brandenburg", "country": "Germany", "latitude": 52.3, "longitude": 14.5},
+    {"name": "Frankfort", "admin1": "Kentucky", "country": "United States", "latitude": 38.2, "longitude": -84.9},
+]}
+FORECAST = {"current": {"time": "2026-12-13T08:30", "temperature_2m": 3.8, "apparent_temperature": 0.1,
+                        "relative_humidity_2m": 93, "precipitation": 0.2, "weather_code": 61,
+                        "wind_speed_10m": 15.0},
+            "daily": {"time": ["2026-12-13"], "weather_code": [80], "temperature_2m_min": [3.1],
+                      "temperature_2m_max": [8.4], "precipitation_probability_max": [100]}}
+
+
+@pytest.mark.parametrize("query,place", [
+    ("current weather in frankfurt, germany", ("frankfurt", "germany")),
+    ("what's the weather in Paris today?", ("Paris", "")),
+    ("forecast for Austin, Texas", ("Austin", "Texas")),
+])
+def test_weather_place(query, place):
+    assert web._weather_place(query) == place
+
+
+def test_weather_comes_first_with_real_numbers():
+    geo = {"results": list(reversed(GEO["results"]))}  # the US one first: the country decides
+    routes = {"geocoding-api.open-meteo.com": (geo, "application/json"),
+              "api.open-meteo.com/v1/forecast": (FORECAST, "application/json"),
+              "en.wikipedia.org": ({"query": {"search": [{"title": "Frankfurt", "snippet": "a German city"}]}},
+                                   "application/json")}
+    with mock.patch.object(web, "_get", fake_get(routes)):
+        out = web.search_text({"query": "current weather in frankfurt, germany"})
+    first = out.split("\n2.")[0]
+    assert "Weather in Frankfurt (Oder), Brandenburg, Germany (Open-Meteo)" in first
+    assert "light rain, 3.8°C (feels like 0.1°C), humidity 93%" in first
+    assert "2026-12-13: rain showers, 3.1–8.4°C, 100% chance of rain" in first
+    assert "no news, prices or other live information" in out
+
+
+def test_results_that_only_share_a_word_drop_out():
+    routes = {"developer.mozilla.org/api": ({"documents": [
+                  {"title": "current", "mdn_url": "/x", "summary": "XPath function"},
+                  {"title": "Array map", "mdn_url": "/a", "summary": "javascript array map"}]}, "application/json"),
+              "en.wikipedia.org": ({"query": {"search": [
+                  {"title": "JavaScript arrays", "snippet": "map and filter"},
+                  {"title": "Map (JavaScript)", "snippet": "array map method"}]}}, "application/json")}
+    with mock.patch.object(web, "_get", fake_get(routes)):
+        titles = [r["title"] for r in web.search("current javascript array map")]
+    assert titles[-1] != "current" or len(titles) < 4
+    assert "current" not in titles
