@@ -204,3 +204,66 @@ def test_ordinary_json_is_not_mistaken_for_questions():
     resp = {"choices": [{"message": {"role": "assistant",
                                      "content": 'Example: {"questions": 3}'}}]}
     assert chat._extract_tool_calls(resp) == []
+
+
+# ---- questions written as text ----
+
+CALC = """Sure! Before I start creating the files, I'd like to ask a few questions:
+
+1. **Which JavaScript framework would you like to use?**
+   - [ ] None (plain JavaScript)
+   - [ ] React
+   - [ ] Vue.js
+
+2. **Would you like to include a user interface (UI)?**
+   - [ ] Yes
+   - [ ] No
+
+Please let me know your preferences!"""
+
+
+def test_questions_in_text_are_recognised():
+    intro, args = tools.questions_in_text(CALC)
+    assert intro.startswith("Sure! Before I start")
+    qs = tools.normalize_questions(args)
+    assert [q["header"] for q in qs] == ["JavaScript", "User interface"]
+    assert [o["label"] for o in qs[0]["options"]] == ["None (plain JavaScript)", "React", "Vue.js"]
+    _, args = tools.questions_in_text("Which one?\n- **React** - components\n- **Vue**: simpler")
+    assert args["questions"][0]["options"] == [
+        {"label": "React", "description": "components"}, {"label": "Vue", "description": "simpler"}]
+
+
+@pytest.mark.parametrize("text", [
+    "I added the function.\n\nWould you like me to add tests too?",
+    "Here's how:\n- run `npm i`\n- start it\n\nDoes that help?",
+    "Done. Options:\n1. Use React\n2. Use Vue",
+    "Which one?\n```js\nlet a = 1\n```\n- A\n- B",
+    "Which one?\n- A\n- B\n\n" + "Here is a long explanation that follows. " * 10,
+    "\n".join(f"{n}. Question {n}?\n- a\n- b" for n in range(1, 6)),
+])
+def test_ordinary_replies_are_not_turned_into_questions(text):
+    assert tools.questions_in_text(text) is None
+
+
+def test_text_questions_open_the_dialog_and_the_model_carries_on():
+    seen = {}
+
+    def ask(questions):
+        seen["q"] = questions
+        return [{"selected": ["None (plain JavaScript)"], "own": ""}, {"selected": ["Yes"], "own": ""}]
+
+    reply, history = _turn(ask, [_text(CALC), _text("Making a plain JS calculator.")])
+    assert [q["header"] for q in seen["q"]] == ["JavaScript", "User interface"]
+    call = [m for m in history if m.get("tool_calls")][0]
+    assert call["tool_calls"][0]["function"]["name"] == "ask_user"
+    tool_msg = [m for m in history if m["role"] == "tool"][0]
+    assert "None (plain JavaScript)" in tool_msg["content"]
+    assert reply == "Making a plain JS calculator."
+
+
+def test_text_questions_are_left_alone_without_an_asker_or_twice():
+    reply, _ = _turn(None, [_text(CALC)])
+    assert reply == CALC
+    reply, history = _turn(lambda qs: [{"selected": ["React"], "own": ""}] * 2,
+                           [_text(CALC), _text(CALC)])
+    assert reply == CALC and sum(1 for m in history if m["role"] == "tool") == 1

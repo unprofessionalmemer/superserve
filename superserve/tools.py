@@ -6,6 +6,7 @@ use judgement about what you run.
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -208,6 +209,91 @@ def normalize_questions(args):
     if not clean:
         raise ValueError("each question needs a 'question' text (and ideally 2-4 'options')")
     return clean
+
+
+_Q_NUMBERED = re.compile(r"^(\d+)[.)]\s+(.*)$")
+_Q_BULLET = re.compile(r"^(?:[-*•+]|[a-zA-Z][.)])\s+(.*)$")
+_Q_CHECKBOX = re.compile(r"^\[[ xX]?\]\s*")
+_HEADER_SKIP = set("""which what who where when how would will do does did should shall
+could can you your we i is are there any a an the to of for in on with like want prefer
+kind sort type include use add have need make be it this that or and many much""".split())
+
+
+def _plain(text):
+    """A line of markdown without emphasis, heading marks or trailing colon."""
+    text = re.sub(r"^#+\s*", "", text.strip())
+    text = re.sub(r"(\*\*|__|`)", "", text)
+    return text.strip().rstrip(":").strip()
+
+
+def _short_header(question):
+    """A tab label from a question: its first meaningful words, up to 16 chars."""
+    words = [w for w in re.findall(r"[A-Za-z][\w+#.-]*", re.sub(r"\(.*?\)", "", question))
+             if w.lower() not in _HEADER_SKIP]
+    header = ""
+    for w in words:
+        joined = f"{header} {w}".strip()
+        if len(joined) > 16:
+            break
+        header = joined
+    return (header[:1].upper() + header[1:]) if header else ""
+
+
+def questions_in_text(text):
+    """Spot a reply that asks the user questions in plain text, which small
+    models often write instead of calling ask_user, e.g.
+
+        1. Which framework would you like to use?
+           - [ ] None (plain JavaScript)
+           - [ ] React
+
+    Returns (intro, ask_user arguments) or None. To leave real answers alone,
+    it needs 1-4 questions, at least one with two or more options, no code,
+    and little text after the questions."""
+    if not text or "```" in text:
+        return None
+    lines = text.splitlines()
+    questions, intro, outro = [], [], []
+    current = None  # (indent, question dict)
+    for raw in lines:
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        line = raw.strip()
+        num = _Q_NUMBERED.match(line)
+        body = _plain(num.group(2) if num else line)
+        bullet = _Q_BULLET.match(line)
+        if body.endswith("?") and (num or line.startswith(("#", "**")) or not bullet) \
+                and not (current and indent > current[0] and bullet):
+            current = (indent, {"question": body, "options": []})
+            questions.append(current[1])
+            outro = []
+            continue
+        if current and (bullet or (num and indent > current[0])) and not outro:
+            label = _plain(_Q_CHECKBOX.sub("", _plain((bullet or num).group(
+                1 if bullet else 2))))
+            label = _Q_CHECKBOX.sub("", label).strip()
+            desc = ""
+            m = re.match(r"^(.{1,40}?)(?:\s+[-–—]|:)\s+(.+)$", label)
+            if m:
+                label, desc = m.group(1).strip(), m.group(2).strip()
+            if label:
+                current[1]["options"].append({"label": label, "description": desc})
+            continue
+        if questions:
+            outro.append(line)
+        else:
+            intro.append(line)
+    if not 1 <= len(questions) <= MAX_QUESTIONS:
+        return None
+    if not any(len(q["options"]) >= 2 for q in questions):
+        return None
+    if len(" ".join(outro)) > 300:
+        return None
+    for q in questions:
+        q["header"] = _short_header(q["question"])
+        q["options"] = q["options"][:MAX_OPTIONS]
+    return " ".join(intro).strip(), {"questions": questions}
 
 
 def answer_text(question, answer):

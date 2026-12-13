@@ -56,7 +56,9 @@ def build_system(home=None, cwd=None):
         "Before starting a task that could be done in quite different ways the user "
         "hasn't chosen between (which language, framework, library or database; "
         "what to include; where things go), call the ask_user tool first with one to "
-        "three short questions and 2-4 options each, instead of guessing. For "
+        "three short questions and 2-4 options each, instead of guessing (never "
+        "write the questions in your reply: the tool shows them to the user as a "
+        "dialog). For "
         "example, 'add a database to my app' should first ask which database. Don't "
         "ask when the request is already specific, when there is one obvious way, or "
         "about things you can find out with the other tools. "
@@ -755,6 +757,7 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     on_stats = getattr(out, "stats", None)
     say = out.line if out else (lambda text: print(text, flush=True))
     turn = {}
+    asked_in_text = False
     for _ in range(MAX_AGENT_TURNS):
         if out:
             out.wait("thinking")
@@ -770,8 +773,24 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
             on_stats(turn)
         calls = response["_calls"]
         if not calls:
-            # No tool call: this is the final answer. Append assistant message.
             content = response["choices"][0]["message"].get("content") or ""
+            # Questions written out as text instead of an ask_user call: ask
+            # them properly (once per turn), then let the model carry on.
+            found = (tools.questions_in_text(content)
+                     if ask and "ask_user" in known and not asked_in_text else None)
+            if found:
+                asked_in_text = True
+                intro, qargs = found
+                if out:
+                    out.tool_call("ask_user", qargs)
+                history.append({"role": "assistant", "content": intro or None, "tool_calls": [
+                    {"id": "text_questions", "type": "function",
+                     "function": {"name": "ask_user", "arguments": json.dumps(qargs)}}]})
+                ok, output = _ask_user(qargs, ask, out)
+                history.append({"role": "tool", "tool_call_id": "text_questions",
+                                "content": output})
+                continue
+            # No tool call: this is the final answer. Append assistant message.
             history.append({"role": "assistant", "content": content})
             return content
 
