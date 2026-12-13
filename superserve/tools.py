@@ -405,8 +405,9 @@ def _bash(args):
     try:
         proc = subprocess.run(
             command, shell=True, capture_output=True, text=True,
-            timeout=TIMEOUT_SECONDS, cwd=os.getcwd(),
-            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            timeout=TIMEOUT_SECONDS, cwd=os.getcwd(), stdin=subprocess.DEVNULL,
+            # No one can answer prompts: CI=1 makes npm, ng, create-* etc. use defaults.
+            env={**os.environ, "PYTHONUNBUFFERED": "1", "CI": "1"},
         )
     except FileNotFoundError as e:
         return f"Error: {e}"
@@ -464,6 +465,9 @@ def _edit(args):
         return f"Error: no such file: {path}"
     if not old:
         return "Error: old_text is empty. Use write to create a file."
+    if old == new:
+        return ("Error: new_text is the same as old_text, so nothing would change. Put "
+                "the changed text in new_text.")
     try:
         data = p.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:

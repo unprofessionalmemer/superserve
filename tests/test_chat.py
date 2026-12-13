@@ -1,6 +1,7 @@
 """Tests for chat commands and sessions."""
 import contextlib
 import io
+import os
 import json
 from unittest import mock
 
@@ -110,20 +111,23 @@ def _paste_stream(text):
 PASTED = "Here is the updated styles.css:\n```css\nbody {\n  margin: 0;\n}\n.btn { transition: 1s; }\n```"
 
 
-def test_pasted_code_for_an_existing_file_gets_one_reminder(tmp_path, monkeypatch):
+def test_pasted_file_is_saved_after_approval_and_the_model_carries_on(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "styles.css").write_text("body {}\n")
-    edit = ('{"name": "write", "arguments": {"path": "styles.css", '
-            '"content": "body { margin: 0; }\\n"}}')
-    replies = [_paste_stream(PASTED), _paste_stream(edit), _paste_stream("Added the animations.")]
+    replies = [_paste_stream(PASTED), _paste_stream("Added the animations.")]
     history = [{"role": "user", "content": "let's add some animations to it"}]
+    asked = []
     with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
-        reply = chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True,
+        reply = chat.agent_turn("http://h", "m", history,
+                                confirm=lambda n, a: asked.append((n, a["path"])) or True,
                                 nudge_edits=True)
     assert reply == "Added the animations."
-    assert (tmp_path / "styles.css").read_text() == "body { margin: 0; }\n"
-    reminders = [m for m in history if str(m.get("content", "")).startswith(chat.AUTO_PREFIX)]
-    assert len(reminders) == 1 and "styles.css" in reminders[0]["content"]
+    assert asked == [("write", str(tmp_path / "styles.css"))]
+    assert (tmp_path / "styles.css").read_text() == (
+        "body {\n  margin: 0;\n}\n.btn { transition: 1s; }\n")
+    call = [m for m in history if m.get("tool_calls")][0]
+    assert call["content"] == PASTED and call["tool_calls"][0]["function"]["name"] == "write"
+    assert [m["role"] for m in history].count("tool") == 1
 
 
 @pytest.mark.parametrize("asked", ["show me the css for styles.css", "how would I animate it?",
@@ -151,19 +155,133 @@ def test_no_reminder_unless_asked_for():
         assert chat.agent_turn("http://h", "m", history) == PASTED
 
 
-def test_a_promise_without_a_change_gets_a_reminder(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reply", [
+    "Sure, I'll add a simple animation to the buttons.",
+    "Here are the steps:\n1. Create the folder.\n2. Write calc.js.\n\nLet's begin.",
+    "I created index.html. Next, I'll add the styles.",
+    "Let's proceed with these steps. Let me know if you need anything else.",
+])
+def test_stopping_at_a_plan_means_carry_on(reply):
+    history = [{"role": "user", "content": "go ahead"}]
+    assert "Keep going" in chat._unfinished_change(reply, history)
+    assert "next reply must do it" in chat._unfinished_change(reply, history, second=True)
+
+
+@pytest.mark.parametrize("reply", [
+    "Which framework would you like?",
+    "I created index.html, styles.css and script.js. The calculator is now ready.",
+    "Done! You can now open index.html. I'll be happy to help with anything else.",
+    "The function adds two numbers.",
+])
+def test_finished_or_asking_replies_end_the_turn(reply):
+    history = [{"role": "user", "content": "make a calculator"}]
+    assert chat._unfinished_change(reply, history) is None
+
+
+def test_questions_from_the_user_are_answered_not_continued():
+    history = [{"role": "user", "content": "how would you build it?"}]
+    assert chat._unfinished_change("I'll use plain JS. Let's begin with the HTML.", history) is None
+
+
+def test_it_keeps_going_until_done_and_gives_up_when_stuck(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "styles.css").write_text("body {}\n")
-    history = [{"role": "assistant", "content": None, "tool_calls": [{"id": "c", "type": "function",
-                "function": {"name": "write", "arguments": '{"path": "styles.css"}'}}]},
-               {"role": "user", "content": "let's add some animations to it"}]
-    assert "nothing has been changed" in chat._unfinished_change(
-        "Sure, I'll add a simple animation to the buttons.", history)
-    assert chat._unfinished_change("Which animation would you like?", history) is None
-    assert "nothing has been changed" in chat._unfinished_change(
-        "Here's what we'll do:\n1. Add keyframes to styles.css\n2. Apply them", history)
-    second = chat._unfinished_change("Sure, I'll add it.", history, second=True)
-    assert "edit tool call on styles.css" in second and "body {}" in second
-    assert chat._unfinished_change("Done: the buttons now fade in.", history) is None
-    history[-1]["content"] = "what animations could I add?"
-    assert chat._unfinished_change("I'll list a few options.", history) is None
+    write = ('{"name": "write", "arguments": {"path": "calc.js", "content": "x\\n"}}')
+    replies = [_paste_stream("Here's the plan:\n1. Write calc.js\n\nLet's begin."),
+               _paste_stream(write),
+               _paste_stream("Wrote calc.js. Next, I'll add package.json."),
+               _paste_stream("Let's continue."),
+               _paste_stream("I'll do it now."),
+               _paste_stream("never asked for")]
+    history = [{"role": "user", "content": "create a calculator in this folder"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        reply = chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True,
+                                nudge_edits=True)
+    assert (tmp_path / "calc.js").exists()
+    assert reply == "I'll do it now."  # two carry-ons without progress: stop there
+    assert len(replies) == 1
+    pushes = [m for m in history if str(m.get("content", "")).startswith(chat.AUTO_PREFIX)]
+    assert len(pushes) == 3
+
+
+# ---- carrying out what a reply describes ----
+
+def _hist(asked, paths=()):
+    h = []
+    for i, p in enumerate(paths):
+        h.append({"role": "assistant", "content": None, "tool_calls": [{"id": f"c{i}",
+                  "type": "function", "function": {"name": "write",
+                                                   "arguments": json.dumps({"path": p})}}]})
+    return h + [{"role": "user", "content": asked}]
+
+
+def test_commands_and_new_files_go_next_to_the_project(tmp_path, monkeypatch):
+    project = tmp_path / "CalcTestMk2"
+    project.mkdir()
+    (project / "index.html").write_text("<html></html>\n")
+    monkeypatch.chdir(tmp_path)
+    reply = ("First, let's create the project:\n\n```sh\nng new calc --style=css\n```\n\n"
+             "Then update **script.js**:\n\n```javascript\nlet x = 1;\n```\n\n"
+             "Again:\n```sh\nng new calc --style=css\n```\n"
+             "Start it:\n```bash\nng serve\n```")
+    actions, partial = chat._actions_in_reply(
+        reply, _hist("make it in angular", [str(project / "index.html")]))
+    assert actions == [("bash", {"command": "ng new calc --style=css"}),
+                       ("write", {"path": str(project / "script.js"), "content": "let x = 1;\n"})]
+    assert partial == []
+
+
+def test_file_name_in_a_first_line_comment(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    actions, _ = chat._actions_in_reply("Here:\n```js\n// app.js\nrun();\n```", _hist("add run"))
+    assert actions == [("write", {"path": str(tmp_path / "app.js"), "content": "run();\n"})]
+
+
+def test_parts_of_files_are_not_saved(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "index.html").write_text("<html>\n" + "<p>x</p>\n" * 30 + "</html>\n")
+    (tmp_path / "a.css").write_text("a {}\n")
+    reply = ("Update index.html:\n```html\n<div id='history'></div>\n```\n"
+             "And a.css:\n```css\n/* ... existing styles ... */\nb {}\n```")
+    actions, partial = chat._actions_in_reply(reply, _hist("add a history panel"))
+    assert actions == [] and partial == ["index.html", "a.css"]
+
+
+@pytest.mark.parametrize("asked,reply", [
+    ("how do I install it?", "Run:\n```sh\nnpm install\n```"),
+    ("add a database", "Which one would you like?\n```sh\nnpm i pg\n```"),
+    ("explain index.html", "index.html:\n```html\n<html></html>\n```"),
+])
+def test_questions_and_explanations_are_not_carried_out(tmp_path, monkeypatch, asked, reply):
+    monkeypatch.chdir(tmp_path)
+    assert chat._actions_in_reply(reply, _hist(asked)) == ([], [])
+
+
+def test_a_refusal_skips_the_rest(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    reply = "Let's do it:\n```sh\necho one\n```\nThen a.txt:\n```text\nhi\n```"
+    replies = [_paste_stream(reply), _paste_stream("OK, I won't.")]
+    history = [{"role": "user", "content": "set it up"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        chat.agent_turn("http://h", "m", history, confirm=lambda n, a: False, nudge_edits=True)
+    tools_msgs = [m["content"] for m in history if m["role"] == "tool"]
+    assert tools_msgs[0] == chat.DECLINED_MESSAGE and tools_msgs[1].startswith("Skipped")
+    assert not (tmp_path / "a.txt").exists()
+
+
+def test_tool_calls_written_as_shell_commands(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    reply = ('Create it:\n```sh\nwrite --content "\n<p class=\\"x\\">hi</p>\n" --path ~/p/index.html\n```\n'
+             'Then:\n```sh\nedit --new_text "b" --old_text "\na\n" --path a.txt\n```\n'
+             'And:\n```sh\nng new calc\n```')
+    actions, _ = chat._actions_in_reply(reply, _hist("make it"), done={"ng new calc"})
+    assert actions == [
+        ("write", {"path": os.path.expanduser("~/p/index.html"), "content": '<p class="x">hi</p>\n'}),
+        ("edit", {"path": "a.txt", "new_text": "b", "old_text": "a\n"})]
+
+
+@pytest.mark.parametrize("cmd", ["node src/index.js <operation> <number1> <number2>",
+                                 "export API_KEY=your-api-key", "cp ... dest"])
+def test_usage_examples_are_not_run(tmp_path, monkeypatch, cmd):
+    monkeypatch.chdir(tmp_path)
+    actions, _ = chat._actions_in_reply(f"Run it:\n```bash\n{cmd}\n```", _hist("set it up"))
+    assert actions == []

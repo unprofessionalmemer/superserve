@@ -180,6 +180,13 @@ class ToolLine(Static):
         self.update(t)
 
 
+class _NoWidget:
+    """Stands in for a widget that isn't mounted (yet or any more)."""
+
+    def update(self, *args, **kwargs):
+        pass
+
+
 class Thinking(Static):
     """The model at work, shown in the chat: "⠋ thinking 4s", with a thinking
     model's reasoning streaming below it. Afterwards it shrinks to "∴ thought
@@ -860,10 +867,15 @@ class SuperServeApp(App):
 
     def _w(self, name):
         """A widget of the main screen, found once. (query_one looks at the
-        screen in front, which may be a dialog when a timer fires.)"""
+        screen in front, which may be a dialog when a timer fires.) While the
+        app starts or shuts down it may not be there: then a stand-in whose
+        update() does nothing."""
         cache = self.__dict__.setdefault("_widgets", {})
         if name not in cache:
-            cache[name] = self.screen_stack[0].query_one(f"#{name}", Static)
+            try:
+                cache[name] = self.screen_stack[0].query_one(f"#{name}", Static)
+            except Exception:
+                return _NoWidget()
         return cache[name]
 
     def on_mount(self):

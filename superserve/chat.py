@@ -59,6 +59,12 @@ def build_system(home=None, cwd=None):
         "'add animations to it' or 'make it blue', make the change in the files "
         "yourself with edit or write: never paste the new code into your reply for "
         "the user to copy. Show code in a reply only when the user asks to see it. "
+        "Work until the task is finished: don't stop after describing a plan or one "
+        "step, and don't wait for the user to say go ahead; do every step with the "
+        "tools, then say briefly what you did. "
+        "(If a tool call is hard to get right, you may instead give a file's complete "
+        "new contents in a code block with its path on the line just above it: "
+        "SuperServe saves it after the user approves.) "
         "Before starting a task that could be done in quite different ways the user "
         "hasn't chosen between (which language, framework, library or database; "
         "what to include; where things go), call the ask_user tool first with one to "
@@ -799,46 +805,235 @@ _ASKING = re.compile(r"^(how|what|why|where|when|which|who|is|are|does|do|explai
 _FILE_NAME = re.compile(r"(?<![\w/.-])([\w./~-]*[\w-]\.[A-Za-z][\w]{0,7})(?![\w/-])")
 
 
-_PROMISE = re.compile(r"\b(I'll|I will|I'm going to|I am going to|let me|let's|we'll|we will|"
-                      r"here's what|here is what|here are the (changes|steps|updates)|"
-                      r"the following (changes|steps)|you can add|you could add|add the following)\b",
-                      re.I)
+# A reply that ends by announcing what comes next, rather than having done it.
+_NEXT = re.compile(r"\b(I'll|I will|I'm going to|I am going to|let me|let's|we'll|we will|"
+                   r"next,? (I|we)|now,? (I|we)|here's what I'll|here are the steps|"
+                   r"(following|these) steps|start by|begin|proceed)\b", re.I)
+# Signs it finished: then "I'll" is just politeness.
+_DONE = re.compile(r"\b(is|are) (now )?(ready|complete|done|working|set up)\b|"
+                   r"\bhas been (created|added|updated|set up|completed)\b|\byou can now\b|"
+                   r"\ball set\b|\bthat's it\b|\bcompleted\b|\bdone[.!]", re.I)
+_CLOSING = re.compile(r"let me know|if you (need|have|want|'d like)|feel free|happy to help|"
+                      r"hope (this|that|it)|enjoy", re.I)
+
+
+def _announces_next_step(reply):
+    """True if a reply stops at a plan or at "Let's begin." instead of doing it."""
+    text = re.sub(r"```.*?(?:```|$)", " ", reply or "", flags=re.S)
+    sentences = [x for x in re.split(r"(?<=[.!:])\s+|\n+", text) if x.strip()]
+    sentences = [x for x in sentences if not _CLOSING.search(x)]
+    if not sentences:
+        return False
+    tail = " ".join(sentences[-2:])
+    return bool(_NEXT.search(" ".join(sentences))) and not _DONE.search(tail)
 
 
 def _unfinished_change(reply, history, second=False):
-    """A reminder for the model when the user asked for a change to their
-    project and the reply didn't make it, or None. Small models often answer
-    'add animations to it' by printing the updated file instead of editing
-    it, or with "Sure, I'll add an animation." or a list of steps, and stop.
-    A reply that asks the user something is left alone. The `second`
-    reminder includes the file, so the model has everything it needs."""
+    """What to tell the model when it stopped before the user's request was
+    carried out, or None. Small models often stop at "Sure, I'll add an
+    animation.", at a list of steps, at "Let's begin.", or after one step of
+    several; or they show part of a file instead of changing it. A reply that
+    asks the user something, or a request that was a question, is left
+    alone. `second` is for a model that made no progress after the first."""
     text = (reply or "").strip()
     if not text or "?" in re.sub(r"```.*?(?:```|$)", " ", text, flags=re.S):
         return None
-    target = _pasted_instead_of_editing(text, history)
-    pasted = target is not None
-    if not pasted and _PROMISE.search(text):
-        target = _project_file(text, history, need_code=False)
-    if not target:
+    users = [m for m in history if m.get("role") == "user"
+             and not str(m.get("content", "")).startswith(AUTO_PREFIX)]
+    asked = str(users[-1].get("content", "")).strip() if users else ""
+    if not asked or _ASKING.search(asked):
         return None
+    target = _pasted_instead_of_editing(text, history)
     if second:
-        try:
-            with open(os.path.expanduser(target), encoding="utf-8") as f:
-                current = f.read()
-        except (OSError, UnicodeDecodeError):
-            current = None
-        shown = (f"\n\n{target} currently contains:\n```\n{current}```"
-                 if current is not None and len(current) < 12000 else "")
-        return (f"Still nothing has been changed. Don't explain or show code: reply with "
-                f"an edit tool call on {target} now (old_text copied exactly from the file, "
-                f"new_text with your change).{shown}")
-    if pasted:
-        return (f"You put the code in your reply instead of changing {target}. Make the "
-                "change yourself now: use the edit tool (or write for a new file). The "
-                "user shouldn't have to copy code. Then say briefly what you changed.")
-    return ("You said what you'd do, but nothing has been changed yet. Do it now: "
-            "read the files you need, then change them with the edit tool (or write "
-            "for a new file). Then say briefly what you changed.")
+        shown = ""
+        if target:
+            try:
+                with open(os.path.expanduser(target), encoding="utf-8") as f:
+                    current = f.read()
+                if len(current) < 12000:
+                    shown = f"\n\n{target} currently contains:\n```\n{current}```"
+            except (OSError, UnicodeDecodeError):
+                pass
+        return ("You still haven't done the next step. Your next reply must do it: a tool "
+                "call (write, edit or bash), or a file's complete contents in a code block "
+                "with its path on the line just above it. No plans or explanations." + shown)
+    if target:
+        return (f"The code you showed for {target} is only part of the file, so it can't "
+                "be saved as it is. Change the file now: use the edit tool, or reply with "
+                f"the complete new contents of {target} in one code block with its path on "
+                "the line just above it. Then carry on with the task.")
+    if _announces_next_step(text):
+        return ("Keep going: do the next step now with the tools (or give a file's "
+                "complete contents in a code block with its path on the line just above "
+                "it). Don't stop to describe the plan or wait for a go-ahead; carry on "
+                "step by step until the whole task is done, then say briefly what you did.")
+    return None
+
+
+_SHELL_LANGS = {"sh", "bash", "shell", "console", "zsh", "terminal", "shell-session"}
+_LANG_EXT = {
+    "html": ("html", "htm"), "css": ("css",), "scss": ("scss",), "javascript": ("js", "mjs", "cjs"),
+    "js": ("js", "mjs", "cjs"), "jsx": ("jsx", "js"), "typescript": ("ts",), "ts": ("ts",),
+    "tsx": ("tsx",), "python": ("py",), "py": ("py",), "json": ("json",), "yaml": ("yml", "yaml"),
+    "yml": ("yml", "yaml"), "toml": ("toml",), "markdown": ("md",), "md": ("md",),
+    "java": ("java",), "c": ("c", "h"), "cpp": ("cpp", "cc", "hpp", "h"), "go": ("go",),
+    "rust": ("rs",), "rs": ("rs",), "ruby": ("rb",), "php": ("php",), "vue": ("vue",),
+    "svelte": ("svelte",), "sql": ("sql",), "xml": ("xml",), "lua": ("lua",),
+}
+# Commands that keep running (servers, watchers): never started from a reply.
+_LONG_RUNNING = re.compile(r"\b(serve|start|dev|watch|nodemon|http\.server|runserver|"
+                           r"flask run|uvicorn|live-server|tail -f|vite)\b(?!-)", re.I)
+# A usage example rather than a command: `node app.js <number1> <number2>`.
+_PLACEHOLDER = re.compile(r"<[A-Za-z_][\w -]*>|\b(YOUR|your)[_-][\w-]+|\.\.\.")
+# Lines that stand for code left out: the block isn't the whole file.
+_ELIDED = re.compile(r"^\s*(\.\.\.|…|(//|#|<!--|/\*|\{/\*)\s*(\.\.\.|…|rest of|existing|"
+                     r"other |previous|same as|unchanged|your )).*$", re.I | re.M)
+_COMMENT_NAME = re.compile(r"^\s*(?://|#|<!--|/\*)\s*(?:file:?\s*)?([\w./~-]+\.[A-Za-z]\w{0,7})"
+                           r"\s*(?:-->|\*/)?\s*$")
+
+
+def _known_paths(history):
+    """Paths the conversation's tool calls used, most recent first."""
+    found = []
+    for m in reversed(history):
+        for tc in m.get("tool_calls") or []:
+            try:
+                args = json.loads((tc.get("function") or {}).get("arguments") or "{}")
+            except ValueError:
+                continue
+            path = args.get("path") if isinstance(args, dict) else None
+            if isinstance(path, str) and path and path not in found:
+                found.append(path)
+    return found
+
+
+def _resolve_name(name, history):
+    """Where a file named in a reply lives: an absolute or ~ path as is, a
+    file the chat already used whose path ends with the name, one that exists
+    here, or else a new file next to the files the chat has been working on."""
+    name = name.strip("`*'\"")
+    path = os.path.expanduser(name)
+    if os.path.isabs(path):
+        return path
+    known = [os.path.expanduser(p) for p in _known_paths(history)]
+    for k in known:
+        if k == name or k.endswith(os.sep + name):
+            return k if os.path.isabs(k) else os.path.abspath(k)
+    if os.path.exists(path):
+        return os.path.abspath(path)
+    for k in known:  # a new file in the project the chat is working on
+        folder = os.path.dirname(os.path.abspath(k))
+        if os.path.isdir(folder):
+            return os.path.join(folder, name)
+    return os.path.abspath(path)
+
+
+def _pseudo_tool_call(command):
+    """A tool call written as a shell command, which small models do:
+    `write --path a.js --content "..."` or `edit --path a --old_text ... --new_text ...`.
+    Returns (name, args) or None."""
+    import shlex
+    first = command.lstrip().split(None, 1)[0] if command.strip() else ""
+    name, _ = tools.canonical(first, {})
+    if name not in ("write", "edit", "read", "ls") or "--" not in command:
+        return None
+    try:
+        words = shlex.split(command, posix=True)
+    except ValueError:
+        return None
+    args, key = {}, None
+    for w in words[1:]:
+        if w.startswith("--"):
+            key, _, value = w[2:].partition("=")
+            key = key.replace("-", "_")
+            args[key] = value
+            if value:
+                key = None
+        elif key is not None:
+            args[key] = w
+            key = None
+    name, args = tools.canonical(name, args)
+    for k in ("content", "old_text", "new_text"):
+        if isinstance(args.get(k), str) and args[k].startswith("\n"):
+            args[k] = args[k][1:]  # the quote was followed by a line break
+    if not args.get("path") or (name == "write" and "content" not in args) \
+            or (name == "edit" and "old_text" not in args):
+        return None
+    args["path"] = os.path.expanduser(args["path"])
+    return name, args
+
+
+def _actions_in_reply(reply, history, done=()):
+    """What a reply shows that should have been tool calls, as (actions,
+    partial): actions are ("write", args) for complete files and ("bash",
+    args) for commands, in order; partial lists files the reply shows only
+    part of. Small models write a file or command in a code block far more
+    reliably than as a tool call, so SuperServe carries these out itself
+    (with the user's approval, like any tool call)."""
+    users = [m for m in history if m.get("role") == "user"
+             and not str(m.get("content", "")).startswith(AUTO_PREFIX)]
+    asked = str(users[-1].get("content", "")).strip() if users else ""
+    text = reply or ""
+    if not asked or _ASKING.search(asked) \
+            or "?" in re.sub(r"```.*?(?:```|$)", " ", text, flags=re.S):
+        return [], []
+    actions, partial, seen_cmds, seen_paths = [], [], set(), set()
+    pos = 0
+    for m in re.finditer(r"```([^\n`]*)\n(.*?)```", text, re.S):
+        before = text[pos:m.start()]
+        pos = m.end()
+        lang = m.group(1).strip().lower().split(" ")[0] if m.group(1).strip() else ""
+        code = m.group(2)
+        if not code.strip() or lang == "diff":
+            continue
+        if lang in _SHELL_LANGS or (not lang and code.lstrip().startswith("$ ")):
+            lines = [re.sub(r"^\s*\$\s+", "", ln) for ln in code.splitlines()]
+            lines = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+            command = "\n".join(lines)
+            pseudo = _pseudo_tool_call(command)
+            if pseudo:
+                actions.append(pseudo)
+                continue
+            if command and command not in seen_cmds and command not in done \
+                    and not _LONG_RUNNING.search(command) and not _PLACEHOLDER.search(command):
+                seen_cmds.add(command)
+                actions.append(("bash", {"command": command}))
+            continue
+        # A file: named in a comment on its first line, or just before the block.
+        first, _, rest = code.partition("\n")
+        named = _COMMENT_NAME.match(first)
+        if named:
+            names, code = [named.group(1)], rest
+        else:
+            lead = [ln for ln in before.strip().splitlines() if ln.strip()][-2:]
+            names = _FILE_NAME.findall(" ".join(lead))
+        exts = _LANG_EXT.get(lang)
+        if exts:
+            names = [n for n in names if n.lower().rsplit(".", 1)[-1] in exts]
+        if not names:
+            continue
+        path = _resolve_name(names[-1], history)
+        if path in seen_paths or _ELIDED.search(code):
+            if _ELIDED.search(code):
+                partial.append(names[-1])
+            continue
+        content = code if code.endswith("\n") else code + "\n"
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    old = f.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            if old == content:
+                continue
+            old_lines, new_lines = old.count("\n"), content.count("\n")
+            looks_cut = ("</html>" in old.lower() and "</html>" not in content.lower())
+            if (old_lines > 15 and new_lines < old_lines // 2) or looks_cut:
+                partial.append(names[-1])
+                continue
+        seen_paths.add(path)
+        actions.append(("write", {"path": path, "content": content}))
+    return actions, partial
 
 
 def _pasted_instead_of_editing(reply, history):
@@ -908,8 +1103,9 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     runs (helpers use it to stop blind overwrites). `max_tokens` caps each
     reply, so a model stuck repeating itself can't run on forever.
     `seen_paths` are files whose contents the model has already been shown.
-    With `nudge_edits`, a reply that pastes code for a file instead of
-    changing it gets one reminder to make the change with the tools."""
+    With `nudge_edits` (the main chat), files and commands a reply only shows
+    are carried out (with approval), and a model that stops before the task
+    is done is told to carry on, until it finishes or the user stops it."""
     seen = {_path_key(p) for p in seen_paths}
     extra = [delegate.definition()] if delegate is not None else []
     known = {d["function"]["name"] for d in tools.get_tool_definitions() + extra}
@@ -923,8 +1119,10 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     say = out.line if out else (lambda text: print(text, flush=True))
     turn = {}
     asked_in_text = False
-    changing = False  # an edit, write or helper run was tried this turn
-    nudged = 0  # reminders sent about a change that wasn't made
+    nudged = 0   # times it was told to carry on
+    stalled = 0  # of those, in a row without it doing anything
+    applied = 0  # replies whose code blocks and commands SuperServe carried out
+    ran = set()  # commands carried out from replies: never twice in a turn
     for _ in range(MAX_AGENT_TURNS):
         if out:
             out.wait("thinking")
@@ -959,18 +1157,28 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                 continue
             # No tool call: this is the final answer. Append assistant message.
             history.append({"role": "assistant", "content": content})
-            reminder = (_unfinished_change(content, history, second=nudged > 0)
-                        if nudge_edits and not changing and nudged < 2
+            if nudge_edits and applied < 4 and {"bash", "write"} <= known:
+                actions, _partial = _actions_in_reply(content, history, ran)
+                if actions:
+                    applied += 1
+                    ran.update(a["command"] for n, a in actions if n == "bash")
+                    _carry_out(actions, history, confirm, out, cancel)
+                    stalled = 0
+                    continue
+            reminder = (_unfinished_change(content, history, second=stalled > 0)
+                        if nudge_edits and stalled < 2 and nudged < 8
                         and {"edit", "write"} <= known else None)
             if reminder:
                 nudged += 1
+                stalled += 1
                 history.append({"role": "user", "content": AUTO_PREFIX + reminder})
                 if out:
-                    out.line("↻ reminding it to make the change in the files", "dim")
+                    out.line("↻ carrying on with the task", "dim")
                 continue
             return content
 
         # Execute all tool calls found in this response, in order.
+        stalled = 0  # it's doing things
         read_now = set()  # files read in this same response
         for name, args, call_id in calls:
             if name not in known:
@@ -1019,8 +1227,6 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                     out.tool_result(name, False, refusal)
                 history.append({"role": "tool", "tool_call_id": call_id, "content": refusal})
                 continue
-            if name in ("edit", "write") or (delegate is not None and name == delegate.name):
-                changing = True
             if delegate is not None and name == delegate.name:
                 if out:
                     out.wait("helpers working")
@@ -1311,6 +1517,40 @@ def _accel_command(session, rest, say):
         say("  " + escape(line))
     say("  [dim]switch with /accel regular | accelerated | turbo · /accel workflows · "
         f"own agents: {escape(str(accel.user_agents_dir()))}/*.md[/]")
+
+
+def _carry_out(actions, history, confirm, out, cancel):
+    """Run the files and commands found in the last reply as that reply's tool
+    calls, asking the user first like any tool call. After a refusal the
+    rest is skipped."""
+    message = history[-1]
+    ids = [_new_call_id() for _ in actions]
+    message["tool_calls"] = [{"id": i, "type": "function",
+                              "function": {"name": n, "arguments": json.dumps(a)}}
+                             for i, (n, a) in zip(ids, actions)]
+    if out:
+        out.line("↻ doing what the reply describes (you're asked first, as usual)", "dim")
+    refused = False
+    for call_id, (name, args) in zip(ids, actions):
+        if refused:
+            output = "Skipped: the user declined the step before this one."
+        else:
+            if out:
+                out.tool_call(name, args)
+            if cancel:
+                cancel.check()
+            if confirm is None or confirm(name, args):
+                if out:
+                    out.wait(f"running {name}")
+                ok, output = tools.run_tool(name, args)
+                if out:
+                    out.tool_result(name, ok, output)
+            else:
+                if out:
+                    out.declined()
+                output = DECLINED_MESSAGE
+                refused = True
+        history.append({"role": "tool", "tool_call_id": call_id, "content": output})
 
 
 def _ask_user(args, ask, out):

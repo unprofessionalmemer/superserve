@@ -227,3 +227,15 @@ def test_made_up_tool_and_argument_names_are_understood(tmp_path):
     ok, out = tools.run_tool("run", {"cmd": "echo hi"})
     assert out.strip() == "hi"
     assert tools.canonical("read_file", {"file_path": "x"}) == ("read", {"path": "x"})
+
+
+def test_edit_that_changes_nothing_says_so(tmp_path):
+    f = tmp_path / "a.txt"
+    f.write_text("x = 1\n")
+    ok, out = tools.run_tool("edit", {"path": str(f), "old_text": "x = 1", "new_text": "x = 1"})
+    assert "nothing would change" in out
+
+
+def test_commands_cannot_wait_for_typed_input():
+    ok, out = tools.run_tool("bash", {"command": "read answer; echo \"got:$answer:$CI\""})
+    assert out.strip() == "got::1"
