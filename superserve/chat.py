@@ -6,6 +6,7 @@ exposes that tool set to the model, executes tool calls locally, feeds the
 results back, and streams the final answer.
 """
 
+import html
 import json
 import os
 import re
@@ -537,9 +538,12 @@ def _extract_tool_calls(response):
     if not result and isinstance(message.get("content"), str):
         content = message["content"]
         calls = _all_inline_tool_calls(content)
+        prose = None
+        if not calls:
+            calls, prose = _tag_tool_calls(content)
         if calls:
-            # Drop the tool-call JSON from visible content.
-            message["content"] = None
+            # Drop the tool-call JSON (or tags) from visible content.
+            message["content"] = prose or None
             tcs = []
             for i, (name, args_json) in enumerate(calls):
                 id_ = _new_call_id()
@@ -555,6 +559,51 @@ def _extract_tool_calls(response):
             message["tool_calls"] = tcs
 
     return result
+
+
+# Tools a model may write as a tag, e.g. <web_search query="..."> or
+# <bash>ls</bash>, and the argument a tag's text stands for.
+_TAG_TOOLS = {"web_search": "query", "web_fetch": "url", "bash": "command", "read": "path",
+              "ls": "path", "write": "path", "edit": "path"}
+_TAG = re.compile(r"<([A-Za-z_]+)((?:\s+[A-Za-z_]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))*)\s*/?>"
+                  r"(?:(.*?)</\1\s*>)?", re.S)
+_ATTR = re.compile(r"([A-Za-z_]+)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+
+
+def _tag_tool_calls(text):
+    """Tool calls written as tags outside code blocks: (calls, text without
+    them), calls being [(name, args_json)]."""
+    calls, kept = [], []
+    for i, part in enumerate(re.split(r"(```.*?(?:```|$))", text or "", flags=re.S)):
+        if i % 2:  # a code block: shown to the user, not a call
+            kept.append(part)
+            continue
+
+        def take(m):
+            name, _ = tools.canonical(m.group(1).lower(), {})
+            if name not in _TAG_TOOLS:
+                return m.group(0)
+            args = {a.lower(): html.unescape(v if v is not None else w)
+                    for a, v, w in _ATTR.findall(m.group(2) or "")}
+            body = (m.group(3) or "").strip()
+            if body:
+                try:
+                    extra = json.loads(body)
+                except ValueError:
+                    extra = None
+                if isinstance(extra, dict):
+                    args.update(extra)
+                elif name == "write" and "content" not in args:
+                    args["content"] = m.group(3).lstrip("\n")
+                else:
+                    args.setdefault(_TAG_TOOLS[name], body)
+            name, args = tools.canonical(name, args)
+            if not args.get(_TAG_TOOLS[name]):
+                return m.group(0)
+            calls.append((name, json.dumps(args)))
+            return ""
+        kept.append(_TAG.sub(take, part))
+    return calls, "".join(kept).strip()
 
 
 def _new_call_id():
@@ -829,6 +878,10 @@ _CLOSING = re.compile(r"let me know|if you (need|have|want|'d like)|feel free|ha
                       r"hope (this|that|it)|enjoy", re.I)
 
 
+_LOOKUP = re.compile(r"\b(search|look (it |that |this )?up|look for|check|fetch|browse|"
+                     r"find out|read|run)\b", re.I)
+
+
 def _announces_next_step(reply):
     """True if a reply stops at a plan or at "Let's begin." instead of doing it."""
     text = re.sub(r"```.*?(?:```|$)", " ", reply or "", flags=re.S)
@@ -853,7 +906,14 @@ def _unfinished_change(reply, history, second=False):
     users = [m for m in history if m.get("role") == "user"
              and not str(m.get("content", "")).startswith(AUTO_PREFIX)]
     asked = str(users[-1].get("content", "")).strip() if users else ""
-    if not asked or _ASKING.search(asked):
+    if not asked:
+        return None
+    if _ASKING.search(asked):
+        # A question: answer it. But "I need to search for that. Let's do that."
+        # and stopping means it meant to use a tool and didn't.
+        if _announces_next_step(text) and _LOOKUP.search(text):
+            return ("You said you'd look it up, but didn't call the tool. Do it now: "
+                    "call web_search (or the tool you need) in this reply, then answer.")
         return None
     target = _pasted_instead_of_editing(text, history)
     if second:

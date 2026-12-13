@@ -197,3 +197,40 @@ def test_results_that_only_share_a_word_drop_out():
         titles = [r["title"] for r in web.search("current javascript array map")]
     assert titles[-1] != "current" or len(titles) < 4
     assert "current" not in titles
+
+
+PARIS = ("To provide the weather information in Paris, I need to search the internet for "
+         "the latest data. Let's do that.\n\n<web_search query=\"current weather in Paris\">")
+
+
+def test_a_search_written_as_a_tag_runs():
+    replies = [_text(PARIS), _text("It's 7°C and cloudy in Paris.")]
+    history = [{"role": "user", "content": "what's the weather in paris"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)), \
+         mock.patch.object(web, "search_text", lambda a, *r: f"results for {a['query']}"):
+        reply = chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True)
+    assert reply == "It's 7°C and cloudy in Paris."
+    call = [m for m in history if m.get("tool_calls")][0]
+    assert call["tool_calls"][0]["function"]["name"] == "web_search"
+    assert [m for m in history if m["role"] == "tool"][0]["content"] == \
+        "results for current weather in Paris"
+
+
+@pytest.mark.parametrize("text,calls", [
+    ("<bash>ls -la</bash>", [("bash", {"command": "ls -la"})]),
+    ('<web_fetch url="https://x.org"/>', [("web_fetch", {"url": "https://x.org"})]),
+    ('<search>python 3.13 release</search>', [("web_search", {"query": "python 3.13 release"})]),
+    ('<read path="a.py"></read>', [("read", {"path": "a.py"})]),
+    ('```html\n<read path="x">\n```', []),
+    ('<div class="a">hi</div> <web_search>', []),
+])
+def test_tag_tool_calls(text, calls):
+    found, _ = chat._tag_tool_calls(text)
+    assert [(n, json.loads(a)) for n, a in found] == calls
+
+
+def test_an_announced_lookup_that_stops_is_carried_on():
+    history = [{"role": "user", "content": "what's the weather in paris"}]
+    msg = chat._unfinished_change("I need to search the internet for that. Let's do that.", history)
+    assert "call web_search" in msg
+    assert chat._unfinished_change("It's sunny in Paris.", history) is None

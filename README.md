@@ -230,8 +230,9 @@ The agent can look things up: `web_search` finds documentation and answers,
 and `web_fetch` reads a page as plain text (long pages in pieces).
 
 - **Search needs no account.** By default it asks free public services at
-  once: Stack Overflow (through the Stack Exchange API), MDN, Wikipedia and
-  DuckDuckGo's instant answers. That covers most coding questions. For full
+  once: Stack Overflow (through the Stack Exchange API), MDN, Wikipedia,
+  DuckDuckGo's instant answers and, for weather questions, Open-Meteo. That
+  covers most coding questions, but not news or other live information. For full
   web search, point `search_url` at a [SearXNG](https://docs.searxng.org)
   server (you can run one yourself), or put a Brave Search API key in the
   `BRAVE_API_KEY` environment variable.
