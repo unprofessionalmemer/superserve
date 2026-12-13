@@ -232,7 +232,7 @@ def test_tag_tool_calls(text, calls):
 def test_an_announced_lookup_that_stops_is_carried_on():
     history = [{"role": "user", "content": "what's the weather in paris"}]
     msg = chat._unfinished_change("I need to search the internet for that. Let's do that.", history)
-    assert "call web_search" in msg
+    assert "web_search" in msg and "didn't call the tool" in msg
     assert chat._unfinished_change("It's sunny in Paris.", history) is None
 
 
@@ -282,3 +282,38 @@ def test_tool_output_written_into_a_reply_is_dropped_and_it_carries_on():
                                 nudge_edits=True)
     assert reply == "Rainy, 7°C."
     assert not any("<tool_response>" in str(m.get("content")) for m in history)
+
+
+@pytest.mark.parametrize("reply", [
+    "I don't have real-time weather information. You can check a weather app.",
+    "I don't have real-time data, but you can find the latest Olympic results online.",
+    "As an AI, I can't browse the internet.",
+])
+def test_claiming_no_internet_is_corrected(reply):
+    msg = chat._unfinished_change(reply, [{"role": "user", "content": "what is the weather in paris"}])
+    assert msg and "web_search" in msg
+
+
+SEARCHED = [{"role": "user", "content": "what is the weather in paris"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "Results..."}]
+
+
+def test_offering_to_read_more_after_a_search_is_carried_on():
+    offer = "I've found the current weather information for Paris. Would you like me to read more from the first result?"
+    assert "Don't ask" in chat._unfinished_change(offer, SEARCHED)
+    # the same offer in an ordinary coding chat is a real question
+    assert chat._unfinished_change("Would you like me to check the other files?",
+                                   [{"role": "user", "content": "fix the bug"}]) is None
+
+
+def test_reading_announced_after_sure_is_carried_on():
+    history = SEARCHED + [{"role": "assistant", "content": "Want more?"}, {"role": "user", "content": "sure"}]
+    msg = chat._unfinished_change('Sure, I\'ll read more from the "Olympic Games" Wikipedia page.', history)
+    assert "web_fetch" in msg
+
+
+def test_the_prompt_knows_the_date():
+    import datetime
+    assert str(datetime.date.today().year) in chat.build_system(home="/h", cwd="/h")

@@ -308,7 +308,10 @@ def search_text(args, search_url=None, brave_key=None):
         snippet = " ".join(r["snippet"].split())
         snippet = snippet if r.get("full") else snippet[:240]
         lines.append(f"{n}. {r['title']}\n   {r['url']}\n   {snippet}")
-    lines.append("Read a result with web_fetch (its url).")
+    if results and results[0].get("full"):
+        lines.append("Result 1 has the data itself: answer from it now.")
+    else:
+        lines.append("Read a result with web_fetch (its url).")
     if not search_url and not brave_key:
         lines.append(FREE_SOURCES_NOTE)
     return "\n".join(lines)

@@ -54,7 +54,10 @@ def build_system(home=None, cwd=None, think=False):
     import os as _os
     home = home if home is not None else _os.path.expanduser("~")
     cwd = cwd if cwd is not None else _os.getcwd()
+    import datetime as _dt
+    today = _dt.date.today()
     return (
+        f"Today is {today:%A, %B} {today.day}, {today.year}. "
         "You are SuperServe, a helpful local AI coding assistant running entirely on "
         "this computer. You have tools to run shell commands and read/write files. "
         f"The user's home directory is \"{home}\" and the current working directory "
@@ -86,7 +89,9 @@ def build_system(home=None, cwd=None, think=False):
         "about things you can find out with the other tools. "
         "You can search the internet with web_search and read pages with web_fetch: use "
         "them for things you don't know or that may have changed (library versions, "
-        "APIs, error messages), and name the pages you used. "
+        "APIs, error messages, weather, recent events), and name the pages you used. "
+        "Never say you lack internet or real-time access: search instead. When a result "
+        "answers the question, answer with it right away instead of offering to read more. "
         "The user may decline a tool call; if "
         "so, do not retry it, and ask what they would prefer instead. For ordinary "
         "questions, answer directly in text. After using a tool, briefly summarize "
@@ -882,6 +887,16 @@ _CLOSING = re.compile(r"let me know|if you (need|have|want|'d like)|feel free|ha
 
 _LOOKUP = re.compile(r"\b(search|look (it |that |this )?up|look for|check|fetch|browse|"
                      r"find out|read|run|try (using|another|a different|again|that))\b", re.I)
+# "I don't have real-time information" / "I can't browse the internet".
+_NO_WEB = re.compile(r"\b(don't|do not|can't|cannot|can not|am unable to|I'm unable to|"
+                     r"unable to|not able to|no)\b[^.\n]{0,40}\b(real[- ]time|live data|"
+                     r"current (data|information|info|weather|events|news)|up[- ]to[- ]date|"
+                     r"(access|connect)(ion)? to the (internet|web)|brows(e|ing) the (internet|web)|"
+                     r"internet access|web access)", re.I)
+# "Would you like me to read more from the first result?"
+_OFFER = re.compile(r"\b(would you like|do you want|shall I|should I)\b( me)?( to)?[^?\n]{0,40}"
+                    r"\b(read|search|look|fetch|check|find|open|browse)\b", re.I)
+_FILE_WORK = re.compile(r"\b(file|edit|write|create|fix|add|update|change|install|test)\b", re.I)
 # An API key the model made up: running the command can only fail.
 _FAKE_KEY = re.compile(r"\b(YOUR|your)[_-]?(API|api)?[_-]?(KEY|key|TOKEN|token)\b|"
                        r"<(api[_ -]?key|token|your[^>]*)>|\b(api_?key|appid|token)=(x{3,}|\.\.\.)",
@@ -902,6 +917,17 @@ def _announces_next_step(reply):
     return bool(_NEXT.search(" ".join(sentences))) and not _DONE.search(tail)
 
 
+def _looked_up_this_turn(history):
+    """True if web_search or web_fetch ran since the user's last message."""
+    for m in reversed(history):
+        if m.get("role") == "user" and not str(m.get("content", "")).startswith(AUTO_PREFIX):
+            return False
+        for tc in m.get("tool_calls") or []:
+            if (tc.get("function") or {}).get("name") in ("web_search", "web_fetch"):
+                return True
+    return False
+
+
 def _unfinished_change(reply, history, second=False):
     """What to tell the model when it stopped before the user's request was
     carried out, or None. Small models often stop at "Sure, I'll add an
@@ -910,20 +936,28 @@ def _unfinished_change(reply, history, second=False):
     asks the user something, or a request that was a question, is left
     alone. `second` is for a model that made no progress after the first."""
     text = (reply or "").strip()
-    if not text or "?" in re.sub(r"```.*?(?:```|$)", " ", text, flags=re.S):
+    prose = re.sub(r"```.*?(?:```|$)", " ", text, flags=re.S)
+    if text and tools.web_enabled():
+        if _NO_WEB.search(prose):
+            return ("You can look this up: you have web_search and web_fetch. Call "
+                    "web_search now (put the year in the search for recent events), then "
+                    "answer from the results.")
+        if _OFFER.search(prose) and _looked_up_this_turn(history):
+            return ("Don't ask whether to look further: do it now (web_fetch a result's "
+                    "url, or web_search with other words), then answer. If a result already "
+                    "has the answer, just give it.")
+    if not text or "?" in prose:
         return None
     users = [m for m in history if m.get("role") == "user"
              and not str(m.get("content", "")).startswith(AUTO_PREFIX)]
     asked = str(users[-1].get("content", "")).strip() if users else ""
     if not asked:
         return None
+    if _announces_next_step(text) and _LOOKUP.search(text) and not _FILE_WORK.search(text):
+        return ("You said you'd look it up, but didn't call the tool. Do it now in this "
+                "reply: call web_fetch with the page's url, or web_search, then answer.")
     if _ASKING.search(asked):
-        # A question: answer it. But "I need to search for that. Let's do that."
-        # and stopping means it meant to use a tool and didn't.
-        if _announces_next_step(text) and _LOOKUP.search(text):
-            return ("You said you'd look it up, but didn't call the tool. Do it now: "
-                    "call web_search (or the tool you need) in this reply, then answer.")
-        return None
+        return None  # a question: answering it is enough
     target = _pasted_instead_of_editing(text, history)
     if second:
         shown = ""
