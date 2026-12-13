@@ -9,6 +9,7 @@ chat._Renderer the plain one used when output is piped.
 import contextlib
 import difflib
 import os
+import re
 import signal
 import threading
 import time
@@ -190,6 +191,11 @@ def _summarize_args(name, args):
         return short_path(args.get("path", ""))
     if name == "accelgen":
         return accel_summary(args)
+    if name == "web_search":
+        return " ".join(str(args.get("query", "")).split())
+    if name in ("web_fetch", "open_url"):
+        offset = args.get("offset")
+        return str(args.get("url", "")) + (f"  (from {offset})" if offset else "")
     if name == "ask_user":
         qs = args.get("questions")
         if isinstance(qs, list) and len(qs) > 1:
@@ -198,6 +204,20 @@ def _summarize_args(name, args):
         text = q.get("question", "") if isinstance(q, dict) else str(q)
         return " ".join(str(text).split())
     return ", ".join(f"{k}={v!r}" for k, v in args.items())
+
+
+def web_result_summary(name, output):
+    """'6 results' / 'Array.prototype.map() - MDN · 5,900 characters'."""
+    lines = (output or "").strip().splitlines()
+    if not lines or lines[0].startswith("Error"):
+        return lines[0] if lines else "(no output)"
+    if name == "web_search":
+        n = sum(1 for ln in lines if re.match(r"\d+\. ", ln))
+        return f"{n} result{'s' * (n != 1)}" if n else lines[0]
+    title = lines[0] if not lines[0].startswith("http") else ""
+    size = len(output)
+    more = "  (more to read)" if "more characters" in output else ""
+    return f"{title or 'read the page'} · {size:,} characters{more}"
 
 
 def accel_summary(args):
@@ -387,6 +407,8 @@ class RichRenderer:
             return
         if name == "read" and ok and lines:
             summary = f"read {max(len(lines) - 1, 0)} lines"
+        elif name in ("web_search", "web_fetch") and ok and lines:
+            summary = web_result_summary(name, output)
         elif not lines:
             summary = "(no output)"
         else:
@@ -516,6 +538,11 @@ def tool_request_parts(name, args):
                      Syntax(diff or "(no change)", "diff", theme="monokai",
                             word_wrap=True, background_color="default"))
         title = "edit a file"
+    elif name == "open_url":
+        body = Group(Text(str(args.get("url", "")), style="bold"),
+                     Text("This address wasn't in your messages or in search results.",
+                          style="dim"))
+        title = "open a web page"
     else:
         body = Text(f"{name} {args}")
         title = name

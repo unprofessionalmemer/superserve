@@ -338,11 +338,56 @@ def format_answers(questions, answers, can_ask=True):
 # Tools that change the system or files. The agent asks before running these
 # unless the user opted into auto-approval.
 MUTATING_TOOLS = frozenset({"bash", "write", "edit"})
+# What needs the user's OK: those, and opening a web page that neither the user
+# nor a search result mentioned (the agent passes that as "open_url").
+ASK_FIRST = MUTATING_TOOLS | {"open_url"}
+
+WEB_TOOL_DEFINITIONS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the internet: documentation, Stack Overflow, Wikipedia. Use "
+                           "it for things you don't know or that may have changed (library "
+                           "versions, APIs, error messages). Returns titles, links and "
+                           "snippets; read a result with web_fetch.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "what to look for"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "Read a web page as text (long pages come in pieces: pass the "
+                           "offset it gives you to read on).",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"},
+                               "offset": {"type": "integer", "description": "where to continue"}},
+                "required": ["url"],
+            },
+        },
+    },
+]
 
 
-def get_tool_definitions():
+def web_enabled():
+    try:
+        from . import config
+        return bool(config.get("web"))
+    except Exception:
+        return True
+
+
+def get_tool_definitions(web=None):
     """Return the list of tool schemas to hand to the model."""
-    return TOOL_DEFINITIONS
+    if web is None:
+        web = web_enabled()
+    return TOOL_DEFINITIONS + (WEB_TOOL_DEFINITIONS if web else [])
 
 
 # Names small models sometimes use for these tools, and for their arguments.
@@ -354,6 +399,11 @@ TOOL_ALIASES = {
     "edit_file": "edit", "replace": "edit", "str_replace": "edit",
     "replace_in_file": "edit", "modify": "edit", "patch": "edit",
     "list": "ls", "list_files": "ls", "list_dir": "ls", "dir": "ls",
+    "search": "web_search", "websearch": "web_search", "search_web": "web_search",
+    "google": "web_search", "internet_search": "web_search", "browser_search": "web_search",
+    "fetch": "web_fetch", "webfetch": "web_fetch", "fetch_url": "web_fetch",
+    "get_url": "web_fetch", "browse": "web_fetch", "open_url": "web_fetch",
+    "read_url": "web_fetch", "visit": "web_fetch",
 }
 ARG_ALIASES = {
     "edit": {"old": "old_text", "old_str": "old_text", "old_string": "old_text",
@@ -366,6 +416,8 @@ ARG_ALIASES = {
     "read": {"file": "path", "file_path": "path", "filename": "path"},
     "ls": {"dir": "path", "directory": "path", "folder": "path"},
     "bash": {"cmd": "command", "script": "command", "code": "command"},
+    "web_search": {"q": "query", "search": "query", "text": "query", "keywords": "query"},
+    "web_fetch": {"link": "url", "href": "url", "website": "url", "page": "url", "address": "url"},
 }
 
 
@@ -393,6 +445,12 @@ def run_tool(name, arguments):
             return True, _edit(arguments)
         if name == "ls":
             return True, _ls(arguments)
+        if name in ("web_search", "web_fetch"):
+            from . import config, web
+            if name == "web_fetch":
+                return True, web.fetch_text(arguments)
+            return True, web.search_text(arguments, config.get("search_url") or None,
+                                         os.environ.get("BRAVE_API_KEY") or None)
         return False, f"Unknown tool: {name}"
     except Exception as e:
         return False, f"Tool '{name}' error: {e}"

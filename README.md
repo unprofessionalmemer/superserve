@@ -157,9 +157,9 @@ windows. It shows the same numbers in a line under each reply:
 ```
 
 Both chats work the same way otherwise. The chat is a **full coding agent**, not just a chat. It talks to the local
-model with a tool set — `bash`, `read`, `write`, `edit`, `ls` and `ask_user` — so it can run
-commands, browse and edit files, and answer in text, like pi but without pi
-involved. `edit` replaces one exact snippet in a file, so the model can change a
+model with a tool set — `bash`, `read`, `write`, `edit`, `ls`, `ask_user`,
+`web_search` and `web_fetch` — so it can run commands, browse and edit files,
+look things up online, and answer in text, like pi but without pi involved. `edit` replaces one exact snippet in a file, so the model can change a
 few lines without rewriting (and possibly mangling) the whole file.
 
 - **Answers are rendered markdown**, streamed as the model writes them: headings,
@@ -224,6 +224,36 @@ Pressing Enter means no. `a` allows everything for the rest of the chat, and
 `/auto` turns asking off and on. `-y/--yes` (or `superserve config set
 auto_approve true`) skips the questions entirely. `read` and `ls` never ask.
 
+### Internet access
+
+The agent can look things up: `web_search` finds documentation and answers,
+and `web_fetch` reads a page as plain text (long pages in pieces).
+
+- **Search needs no account.** By default it asks free public services at
+  once: Stack Overflow (through the Stack Exchange API), MDN, Wikipedia and
+  DuckDuckGo's instant answers. That covers most coding questions. For full
+  web search, point `search_url` at a [SearXNG](https://docs.searxng.org)
+  server (you can run one yourself), or put a Brave Search API key in the
+  `BRAVE_API_KEY` environment variable.
+- **Pages:** scripts, styles and navigation are dropped, code keeps its
+  layout, and Stack Overflow questions come with their best answers.
+- **It asks before opening a page** that neither you nor a search result
+  mentioned, since a small model sometimes makes up addresses. Pages from
+  your messages or from search results open without asking.
+- Turn it off with `superserve config set web false`. Only your search
+  words and the pages it opens are sent anywhere; your code isn't.
+
+### Thinking
+
+While the model works, the chat shows `⠋ thinking 4s` where its reply will
+go. Models that reason before answering (for example `qwen3`) stream that
+reasoning there; afterwards it folds to `∴ thought for 12s`, which you can
+click to read again. qwen2.5-coder doesn't reason by itself, so with the
+`think` setting on (the default) SuperServe asks it to start each new task
+with a short plan, which shows up the same way. It's never kept in the
+conversation, so it doesn't use up the context window. Turn it off with
+`superserve config set think false` for slightly faster replies.
+
 ### One-off questions
 
 `superserve ask "..."` runs one agent turn and prints the answer: rendered in a
@@ -251,6 +281,9 @@ declined rather than run unattended.
 | `context_length` | `16384`           | the model's context window in tokens (see below) |
 | `accel`        | `regular`           | accelerated generation for new chats: `regular`, `accelerated` or `turbo` |
 | `helper_model` | `qwen2.5-coder:7b`  | the fast model accelerated generation's helpers use |
+| `web`          | `true`              | let the agent search the internet and read pages |
+| `search_url`   | (empty)             | a SearXNG server for full web search          |
+| `think`        | `true`              | ask the model for a short plan, shown as its thinking |
 
 ## Accelerated generation
 

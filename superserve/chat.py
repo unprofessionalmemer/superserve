@@ -38,9 +38,18 @@ DEFAULT_SYSTEM = (
 )
 
 
-def build_system(home=None, cwd=None):
+THINK_PROMPT = (
+    " Before you act on a new request from the user, think first: start that reply "
+    "with <think>, then 1-4 short sentences on what is being asked and your plan, "
+    "then </think>, and continue in the same reply (with a tool call if the plan "
+    "needs one). The user sees this as your thinking.")
+
+
+def build_system(home=None, cwd=None, think=False):
     """Build the system prompt with the real home and working directory so the
-    model stops guessing paths like /home/user. Pass explicit values in tests."""
+    model stops guessing paths like /home/user. Pass explicit values in tests.
+    With `think`, the model is asked to write a short plan in <think> tags,
+    which the chat shows as its thinking (and never keeps in the history)."""
     import os as _os
     home = home if home is not None else _os.path.expanduser("~")
     cwd = cwd if cwd is not None else _os.getcwd()
@@ -74,11 +83,14 @@ def build_system(home=None, cwd=None):
         "example, 'add a database to my app' should first ask which database. Don't "
         "ask when the request is already specific, when there is one obvious way, or "
         "about things you can find out with the other tools. "
+        "You can search the internet with web_search and read pages with web_fetch: use "
+        "them for things you don't know or that may have changed (library versions, "
+        "APIs, error messages), and name the pages you used. "
         "The user may decline a tool call; if "
         "so, do not retry it, and ask what they would prefer instead. For ordinary "
         "questions, answer directly in text. After using a tool, briefly summarize "
         "what you did. Keep responses concise."
-    )
+    ) + (THINK_PROMPT if think else "")
 
 # Reuse the proxy's detection of inline JSON tool calls, which Ollama sometimes
 # emits in `content` instead of the structured `tool_calls` field.
@@ -657,7 +669,7 @@ def make_confirm(auto_approve=False, input_fn=None, interactive=None, show_fn=No
         prompt or "  Allow? [y]es / [n]o / [a]lways this session: "))
 
     def confirm(name, args):
-        if name not in tools.MUTATING_TOOLS or state["allow_all"]:
+        if name not in tools.ASK_FIRST or state["allow_all"]:
             return True
         if not interactive:
             return False
@@ -1257,7 +1269,12 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                     out.tool_result(name, ok, output)
                 history.append({"role": "tool", "tool_call_id": call_id, "content": output})
                 continue
-            if confirm is None or confirm(name, args):
+            if name == "web_fetch" and not _url_known(args.get("url"), history):
+                # A page neither the user nor a search result mentioned: ask first.
+                asking = ("open_url", {"url": str(args.get("url", ""))})
+            else:
+                asking = (name, args)
+            if confirm is None or confirm(*asking):
                 if cancel:
                     cancel.check()
                 if out:
@@ -1313,7 +1330,14 @@ class ChatSession:
         self.model = model
         self.host = host
         self.cwd = cwd or os.getcwd()
-        self.system = system if system is not None else build_system(cwd=self.cwd)
+        if system is None:
+            from . import config
+            try:
+                think = bool(config.get("think"))
+            except Exception:
+                think = False
+            system = build_system(cwd=self.cwd, think=think)
+        self.system = system
         self.confirm = confirm or make_confirm(auto_approve)
         self.history = []
         self.id = None
@@ -1541,6 +1565,17 @@ def _accel_command(session, rest, say):
         say("  " + escape(line))
     say("  [dim]switch with /accel regular | accelerated | turbo · /accel workflows · "
         f"own agents: {escape(str(accel.user_agents_dir()))}/*.md[/]")
+
+
+def _url_known(url, history):
+    """True if the user or an earlier search/page mentioned this address."""
+    url = str(url or "").strip().split("#", 1)[0].rstrip("/")
+    if not url:
+        return False
+    for m in history:
+        if m.get("role") in ("user", "tool") and url in str(m.get("content") or ""):
+            return True
+    return False
 
 
 def _carry_out(actions, history, confirm, out, cancel):

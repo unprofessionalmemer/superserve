@@ -24,6 +24,11 @@ SETTINGS = {
     "accel": ("regular", "accelerated generation for new chats: regular (off), accelerated "
                          "(2 helpers at once) or turbo (4 at once)"),
     "helper_model": ("qwen2.5-coder:7b", "the fast model accelerated generation's helpers use"),
+    "web": (True, "let the agent search the internet and read web pages"),
+    "search_url": ("", "a SearXNG server for full web search, e.g. http://localhost:8888 "
+                       "(empty: Stack Overflow, MDN, Wikipedia and DuckDuckGo answers)"),
+    "think": (True, "the model writes a short plan before acting, shown as its thinking "
+                    "(a little slower)"),
 }
 
 # Allowed range for whole-number settings.

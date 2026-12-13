@@ -1,0 +1,151 @@
+"""Internet access: search, reading pages, and asking before unknown pages.
+No real network: the HTTP layer is replaced with canned answers."""
+import io
+import json
+from unittest import mock
+
+import pytest
+
+from superserve import chat, tools, web
+
+
+PAGE = b"""<!doctype html><html><head><title>Array map - MDN</title>
+<style>body{}</style><script>var x=1</script></head><body>
+<nav><a href="/home">Home</a></nav>
+<svg><title>icon</title></svg>
+<h1>Array.prototype.map()</h1>
+<p>The <code>map()</code> method creates a new array.</p>
+<ul><li>one</li><li>two</li></ul>
+<pre>const a = [1, 2];
+  a.map(x =&gt; x * 2);</pre>
+<p>See <a href="/en-US/docs/forEach">forEach</a>.</p>
+<footer>cookie banner</footer></body></html>"""
+
+
+def fake_get(routes):
+    def get(url, headers=None, data=None):
+        for key, (body, kind) in routes.items():
+            if key in url:
+                return (body if isinstance(body, bytes) else json.dumps(body).encode()), kind, url
+        raise web.WebError(f"couldn't reach {url} (offline)")
+    return get
+
+
+def test_page_is_read_as_clean_text():
+    with mock.patch.object(web, "_get", fake_get({"mdn": (PAGE, "text/html; charset=utf-8")})):
+        out = web.fetch_text({"url": "https://mdn.example/map"})
+    assert out.startswith("Array map - MDN\nhttps://mdn.example/map")
+    assert "# Array.prototype.map()" in out and "- one\n- two" in out
+    assert "  a.map(x => x * 2);" in out  # code keeps its layout
+    for gone in ("var x", "body{}", "cookie banner", "icon", "Home"):
+        assert gone not in out
+    assert "forEach: https://mdn.example/en-US/docs/forEach" in out  # links listed
+
+
+def test_long_pages_come_in_pieces():
+    long = b"<html><body><p>" + b"word " * 2000 + b"</p></body></html>"
+    with mock.patch.object(web, "_get", fake_get({"long": (long, "text/html")})):
+        first = web.fetch_text({"url": "https://long.example"})
+        assert "call web_fetch with offset=6000" in first
+        second = web.fetch_text({"url": "https://long.example", "offset": 6000})
+    assert "(from character 6000)" in second and "more characters" not in second
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("file:///etc/passwd", "isn't a web address"),
+    ("ftp://x.org/a", "isn't a web address"),
+])
+def test_only_web_addresses(url, expected):
+    assert expected in web.fetch_text({"url": url})
+
+
+def test_pdf_and_binary_are_refused():
+    with mock.patch.object(web, "_get", fake_get({"pdf": (b"%PDF-1.4 ...", "application/pdf"),
+                                                  "zip": (b"PK..", "application/zip")})):
+        assert "PDF" in web.fetch_text({"url": "https://x.example/a.pdf"})
+        assert "application/zip" in web.fetch_text({"url": "https://x.example/a.zip"})
+
+
+def test_search_merges_the_free_sources_and_survives_failures():
+    routes = {
+        "api.stackexchange.com": ({"items": [{"title": "How to map &amp; filter", "link": "https://stackoverflow.com/q/1",
+                                              "score": 5, "answer_count": 2, "is_answered": True}]}, "application/json"),
+        "developer.mozilla.org/api": ({"documents": [{"title": "Array.map", "mdn_url": "/en-US/docs/map",
+                                                       "summary": "Creates a new array."}]}, "application/json"),
+        # Wikipedia and DuckDuckGo are "offline" here
+    }
+    with mock.patch.object(web, "_get", fake_get(routes)):
+        out = web.search_text({"query": "js map"})
+    assert "1. How to map & filter\n   https://stackoverflow.com/q/1" in out
+    assert "2. Array.map\n   https://developer.mozilla.org/en-US/docs/map" in out
+    with mock.patch.object(web, "_get", fake_get({})):
+        assert web.search_text({"query": "js map"}).startswith("Error: no search source")
+
+
+def test_searxng_is_used_when_configured():
+    routes = {"localhost:8888/search": ({"results": [{"title": "T", "url": "https://t.example",
+                                                      "content": "c"}]}, "application/json")}
+    with mock.patch.object(web, "_get", fake_get(routes)):
+        out = web.search_text({"query": "x"}, search_url="http://localhost:8888")
+    assert "1. T\n   https://t.example\n   c" in out
+
+
+def test_stackoverflow_questions_are_read_through_the_api():
+    routes = {
+        "/answers?": ({"items": [{"body": "<p>Use <code>some()</code>.</p>", "score": 9,
+                                  "is_accepted": True}]}, "application/json"),
+        "questions/42?": ({"items": [{"title": "Break in map?", "body": "<p>How?</p>"}]},
+                          "application/json"),
+    }
+    with mock.patch.object(web, "_get", fake_get(routes)):
+        out = web.fetch_text({"url": "https://stackoverflow.com/questions/42/break-in-map"})
+    assert "# Break in map?" in out and "## Answer, score 9 (accepted)" in out
+    assert "Use some()." in out
+
+
+def test_web_tools_are_offered_unless_turned_off():
+    names = {d["function"]["name"] for d in tools.get_tool_definitions(web=True)}
+    assert {"web_search", "web_fetch"} <= names
+    names = {d["function"]["name"] for d in tools.get_tool_definitions(web=False)}
+    assert "web_search" not in names
+    assert tools.canonical("google", {"q": "x"}) == ("web_search", {"query": "x"})
+    assert tools.canonical("browse", {"link": "u"}) == ("web_fetch", {"url": "u"})
+
+
+def _sse(name, args):
+    body = ("data: " + json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c",
+            "function": {"name": name, "arguments": json.dumps(args)}}]}}]}) + "\n\ndata: [DONE]\n\n")
+    return io.BytesIO(body.encode())
+
+
+def _text(t):
+    return io.BytesIO(("data: " + json.dumps({"choices": [{"delta": {"content": t}}]})
+                       + "\n\ndata: [DONE]\n\n").encode())
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_unknown_pages_need_approval(known):
+    url = "https://docs.example/page"
+    history = [{"role": "user", "content": f"read {url}" if known else "read the docs"}]
+    replies = [_sse("web_fetch", {"url": url}), _text("ok")]
+    asked = []
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)), \
+         mock.patch.object(web, "fetch_text", lambda a: "page text"):
+        chat.agent_turn("http://h", "m", history,
+                        confirm=lambda n, a: asked.append(n) or n != "open_url")
+    tool_out = [m["content"] for m in history if m["role"] == "tool"][0]
+    if known:
+        assert asked == ["web_fetch"] and tool_out == "page text"
+    else:
+        assert asked == ["open_url"] and tool_out == chat.DECLINED_MESSAGE
+
+
+def test_ask_first_covers_unknown_pages():
+    confirm = chat.make_confirm(auto_approve=False, interactive=False)
+    assert confirm("web_search", {"query": "x"}) and confirm("web_fetch", {"url": "u"})
+    assert not confirm("open_url", {"url": "u"})
+
+
+def test_thinking_prompt():
+    assert "<think>" in chat.build_system(home="/h", cwd="/h", think=True)
+    assert "<think>" not in chat.build_system(home="/h", cwd="/h")

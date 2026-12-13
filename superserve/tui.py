@@ -114,7 +114,7 @@ class TuiConfirm:
         self.state = {"allow_all": auto_approve}
 
     def __call__(self, name, args):
-        if name not in tools.MUTATING_TOOLS or self.state["allow_all"]:
+        if name not in tools.ASK_FIRST or self.state["allow_all"]:
             return True
         holder = {"answer": None, "done": threading.Event(), "who": chat.requester()}
         self.app.events.append(("confirm", name, args, holder))
@@ -344,6 +344,9 @@ def _result_summary(name, ok, output):
         return ui.accel_result_summary(output), ("dim" if ok else "red")
     if name == "read" and ok and lines:
         return f"read {max(len(lines) - 1, 0)} lines", "dim"
+    if name in ("web_search", "web_fetch") and ok and lines:
+        summary = ui.web_result_summary(name, output)
+        return summary, "red" if summary.startswith("Error") else "dim"
     if not lines:
         return "(no output)", "dim"
     summary = lines[0][:200]

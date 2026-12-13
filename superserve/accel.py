@@ -839,7 +839,7 @@ class Run:
         base = self.session.confirm
 
         def confirm(name, args):
-            if name not in tools.MUTATING_TOOLS or getattr(base, "state", {}).get("allow_all"):
+            if name not in tools.ASK_FIRST or getattr(base, "state", {}).get("allow_all"):
                 return base(name, args)
             waited_from = time.monotonic()
             try:
