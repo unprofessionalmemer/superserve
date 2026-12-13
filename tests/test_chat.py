@@ -113,7 +113,7 @@ PASTED = "Here is the updated styles.css:\n```css\nbody {\n  margin: 0;\n}\n.btn
 
 def test_pasted_file_is_saved_after_approval_and_the_model_carries_on(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "styles.css").write_text("body {}\n")
+    (tmp_path / "styles.css").write_text("body {\n  margin: 0;\n}\n")
     replies = [_paste_stream(PASTED), _paste_stream("Added the animations.")]
     history = [{"role": "user", "content": "let's add some animations to it"}]
     asked = []
@@ -285,3 +285,66 @@ def test_usage_examples_are_not_run(tmp_path, monkeypatch, cmd):
     monkeypatch.chdir(tmp_path)
     actions, _ = chat._actions_in_reply(f"Run it:\n```bash\n{cmd}\n```", _hist("set it up"))
     assert actions == []
+
+
+
+# ---- never losing what's there; checking changes ----
+
+CSS_BEFORE = "".join(f".anim{i} {{ transition: all {i}s; }}\n" for i in range(12))
+
+
+def test_an_addition_is_not_saved_over_the_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "style.css").write_text(CSS_BEFORE)
+    dark = "".join(f".d{i}.dark-mode {{ color: #fff; }}\n" for i in range(12))
+    for lead in ("Update style.css:", "Add these styles to style.css:"):
+        actions, partial = chat._actions_in_reply(f"{lead}\n```css\n{dark}```", _hist("dark mode"))
+        assert actions == [] and partial == ["style.css"]
+    actions, _ = chat._actions_in_reply(f"style.css:\n```css\n{CSS_BEFORE}{dark}```", _hist("dark mode"))
+    assert actions[0][0] == "write"  # the whole file, with the new part: fine
+
+
+def test_write_and_edit_say_when_code_is_lost(tmp_path):
+    from superserve import tools
+    f = tmp_path / "style.css"
+    f.write_text(CSS_BEFORE)
+    ok, out = tools.run_tool("write", {"path": str(f), "content": "body.dark { color: #fff; }\n"})
+    assert "12 lines that were there before are gone" in out
+    f.write_text(CSS_BEFORE)
+    ok, out = tools.run_tool("write", {"path": str(f), "content": CSS_BEFORE + ".x { }\n"})
+    assert "gone" not in out
+    ok, out = tools.run_tool("edit", {"path": str(f), "old_text": CSS_BEFORE[:-1], "new_text": ".y {}"})
+    assert "gone now" in out
+
+
+def test_checks_find_unlinked_files_bad_js_and_json(tmp_path, monkeypatch):
+    import shutil
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "index.html").write_text("<html><style>b{}</style><script src='app.js'></script></html>")
+    (tmp_path / "style.css").write_text("body {}\n")
+    (tmp_path / "app.js").write_text("function f( {\n")
+    (tmp_path / "data.json").write_text("{nope}")
+    found = chat._check_changes({str(tmp_path / n) for n in ("style.css", "app.js", "data.json")})
+    text = "\n".join(found)
+    assert "style.css isn't used: index.html doesn't link to it" in text
+    assert "data.json: not valid JSON" in text
+    assert "app.js isn't used" not in text
+    if shutil.which("node"):
+        assert "app.js line 2: SyntaxError" in text
+
+
+def test_problems_found_after_changes_go_back_to_the_model(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "index.html").write_text("<html></html>\n")
+    write = '{"name": "write", "arguments": {"path": "style.css", "content": "body { }\\n"}}'
+    link = ('{"name": "write", "arguments": {"path": "index.html", "content": '
+            '"<html><link rel=\\"stylesheet\\" href=\\"style.css\\"></html>\\n"}}')
+    replies = [_paste_stream(write), _paste_stream("Added the styles."),
+               _paste_stream(link), _paste_stream("Linked it.")]
+    history = [{"role": "user", "content": "add some styles"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)):
+        reply = chat.agent_turn("http://h", "m", history, confirm=lambda n, a: True,
+                                nudge_edits=True)
+    assert reply == "Linked it."
+    checks = [m["content"] for m in history if "found problems" in str(m.get("content", ""))]
+    assert len(checks) == 1 and "style.css isn't used" in checks[0]

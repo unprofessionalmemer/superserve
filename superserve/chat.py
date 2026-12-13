@@ -1002,11 +1002,11 @@ def _actions_in_reply(reply, history, done=()):
         # A file: named in a comment on its first line, or just before the block.
         first, _, rest = code.partition("\n")
         named = _COMMENT_NAME.match(first)
+        lead_text = [ln for ln in before.strip().splitlines() if ln.strip()][-2:]
         if named:
             names, code = [named.group(1)], rest
         else:
-            lead = [ln for ln in before.strip().splitlines() if ln.strip()][-2:]
-            names = _FILE_NAME.findall(" ".join(lead))
+            names = _FILE_NAME.findall(" ".join(lead_text))
         exts = _LANG_EXT.get(lang)
         if exts:
             names = [n for n in names if n.lower().rsplit(".", 1)[-1] in exts]
@@ -1026,9 +1026,15 @@ def _actions_in_reply(reply, history, done=()):
                 continue
             if old == content:
                 continue
-            old_lines, new_lines = old.count("\n"), content.count("\n")
+            # Only a new version of the whole file replaces it: it must keep most
+            # of what's there. Anything else is a part to add (an edit's job).
+            before = [ln.strip() for ln in old.splitlines() if len(ln.strip()) > 3]
+            after = {ln.strip() for ln in content.splitlines()}
+            kept = sum(1 for ln in before if ln in after)
             looks_cut = ("</html>" in old.lower() and "</html>" not in content.lower())
-            if (old_lines > 15 and new_lines < old_lines // 2) or looks_cut:
+            adding = re.search(r"\b(add|append|insert|include)\b.{0,40}\b(this|these|following)\b|"
+                               r"\b(add|append) (it|them|this) to\b", " ".join(lead_text), re.I)
+            if (before and kept < len(before) * 0.6) or looks_cut or adding:
                 partial.append(names[-1])
                 continue
         seen_paths.add(path)
@@ -1123,6 +1129,8 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     stalled = 0  # of those, in a row without it doing anything
     applied = 0  # replies whose code blocks and commands SuperServe carried out
     ran = set()  # commands carried out from replies: never twice in a turn
+    changed = set()  # files changed this turn, checked when the model says it's done
+    checks, reported = 0, set()
     for _ in range(MAX_AGENT_TURNS):
         if out:
             out.wait("thinking")
@@ -1162,7 +1170,7 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                 if actions:
                     applied += 1
                     ran.update(a["command"] for n, a in actions if n == "bash")
-                    _carry_out(actions, history, confirm, out, cancel)
+                    changed |= _carry_out(actions, history, confirm, out, cancel)
                     stalled = 0
                     continue
             reminder = (_unfinished_change(content, history, second=stalled > 0)
@@ -1175,6 +1183,20 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                 if out:
                     out.line("↻ carrying on with the task", "dim")
                 continue
+            if nudge_edits and changed and checks < 2:
+                found = [p for p in _check_changes(changed) if p not in reported]
+                if found:
+                    checks += 1
+                    reported.update(found)
+                    history.append({"role": "user", "content": AUTO_PREFIX + (
+                        "Checking the files you changed found problems:\n- " + "\n- ".join(found)
+                        + "\nFix them now, then say briefly what you did.")})
+                    if out:
+                        out.line(f"↻ checking the changes: {len(found)} problem"
+                                 f"{'s' * (len(found) != 1)} to fix", "dim")
+                        for p in found:
+                            out.line(f"   · {p}", "dim")
+                    continue
             return content
 
         # Execute all tool calls found in this response, in order.
@@ -1252,6 +1274,8 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
             history.append({"role": "tool", "tool_call_id": call_id, "content": output})
             if name in ("edit", "write") and path:
                 seen.add(path)  # it knows what it wrote
+                if output != DECLINED_MESSAGE and _succeeded(output):
+                    changed.add(os.path.abspath(os.path.expanduser(args["path"])))
         seen |= read_now
     return None  # hit the turn cap
 
@@ -1531,6 +1555,7 @@ def _carry_out(actions, history, confirm, out, cancel):
     if out:
         out.line("↻ doing what the reply describes (you're asked first, as usual)", "dim")
     refused = False
+    changed = set()
     for call_id, (name, args) in zip(ids, actions):
         if refused:
             output = "Skipped: the user declined the step before this one."
@@ -1545,12 +1570,96 @@ def _carry_out(actions, history, confirm, out, cancel):
                 ok, output = tools.run_tool(name, args)
                 if out:
                     out.tool_result(name, ok, output)
+                if name in ("write", "edit") and _succeeded(output):
+                    changed.add(os.path.abspath(os.path.expanduser(args["path"])))
             else:
                 if out:
                     out.declined()
                 output = DECLINED_MESSAGE
                 refused = True
         history.append({"role": "tool", "tool_call_id": call_id, "content": output})
+    return changed
+
+
+def _succeeded(output):
+    return not str(output).startswith(("Error", "Refused", "Not applied", "Skipped"))
+
+
+def _short(path):
+    """A path for messages: relative when inside the working folder, else with ~."""
+    rel = os.path.relpath(path)
+    if not rel.startswith(".."):
+        return rel
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
+def _check_changes(paths):
+    """Problems in files the model changed, found without running the project:
+    Python checks (as for helpers), JavaScript syntax (node --check), JSON,
+    and stylesheets or scripts that no page in their folder uses, so changes
+    to them can't show up."""
+    import shutil
+    import subprocess
+    problems = []
+    py = sorted(p for p in paths if p.endswith(".py"))
+    if py:
+        from . import accel
+        problems += accel.check_python(py, os.getcwd())
+    node = shutil.which("node")
+    for path in sorted(paths):
+        if not os.path.isfile(path) or "node_modules" in path.split(os.sep):
+            continue
+        name = os.path.basename(path)
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if ext == "json":
+            try:
+                json.loads(text)
+            except ValueError as e:
+                problems.append(f"{_short(path)}: not valid JSON ({e})")
+        if ext in ("js", "mjs", "cjs") and node and not re.search(r"return\s*\(?\s*<\w|=>\s*\(?\s*<\w", text):
+            try:
+                r = subprocess.run([node, "--check", path], capture_output=True, text=True,
+                                   timeout=15, stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired):
+                r = None
+            if r is not None and r.returncode != 0:
+                lines = r.stderr.splitlines()
+                where = next((ln for ln in lines if ln.startswith(path + ":")), "")
+                error = next((ln for ln in lines if re.match(r"\w*Error:", ln)), "a syntax error")
+                line = where.rsplit(":", 1)[-1] if where else "?"
+                problems.append(f"{_short(path)} line {line}: {error}")
+        if ext in ("css", "js"):
+            folder = os.path.dirname(path)
+            try:
+                others = os.listdir(folder)
+            except OSError:
+                continue
+            pages = sorted(f for f in others if f.lower().endswith((".html", ".htm")))
+            if not pages:
+                continue
+            used = False
+            for f in others:
+                if f == name or not f.lower().endswith((".html", ".htm", ".css", ".js", ".mjs")):
+                    continue
+                try:
+                    with open(os.path.join(folder, f), encoding="utf-8", errors="replace") as fh:
+                        if name in fh.read():
+                            used = True
+                            break
+                except OSError:
+                    pass
+            if not used:
+                tag = (f'<link rel="stylesheet" href="{name}">' if ext == "css"
+                       else f'<script src="{name}"></script>')
+                problems.append(f"{_short(path)} isn't used: {', '.join(pages)} doesn't link to it "
+                                f"(no {tag}), so what's in it has no effect on the page")
+    return problems
 
 
 def _ask_user(args, ask, out):

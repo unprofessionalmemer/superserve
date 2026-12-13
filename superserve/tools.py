@@ -442,10 +442,33 @@ def _read(args):
     return f"{path}:\n{data}"
 
 
+def _meaningful(text):
+    """The lines of text with real content, stripped."""
+    return [ln.strip() for ln in text.splitlines() if len(ln.strip()) > 3]
+
+
+def _loss_note(old, new):
+    """A note for the model when a change dropped much of what was there,
+    which small models do when they mean to add something: they write only
+    the new part over the file, or replace a block without keeping it."""
+    before, after = _meaningful(old), _meaningful(new)
+    keep = set(after)
+    lost = [ln for ln in before if ln not in keep]
+    if len(lost) < 5 or len(after) >= len(before) * 0.7:
+        return ""
+    sample = "; ".join(lost[:3])[:160]
+    return (f"\nNote: {len(lost)} lines that were there before are gone now (e.g. {sample}). "
+            "If you only meant to add or change part of it, put them back.")
+
+
 def _write(args):
     path = os.path.expanduser(args.get("path", ""))
     content = args.get("content", "")
     p = Path(path)
+    try:
+        before = p.read_text(encoding="utf-8") if p.is_file() else ""
+    except (OSError, UnicodeDecodeError):
+        before = ""
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
@@ -453,7 +476,8 @@ def _write(args):
         return f"Error writing {path}: {e}"
     lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
     return (f"Wrote {lines} lines ({len(content)} chars) to {path}. write replaces the "
-            "whole file: to add to it later, use edit, or write the complete file again.")
+            "whole file: to add to it later, use edit, or write the complete file again."
+            + _loss_note(before, content))
 
 
 def _edit(args):
@@ -507,7 +531,8 @@ def _edit(args):
         return f"Error writing {path}: {e}"
     first = data.count("\n", 0, start)
     return (f"Edited {path}{note}. The changed part now reads:\n"
-            + _numbered(updated, first - 2, first + new.count("\n") + 3))
+            + _numbered(updated, first - 2, first + new.count("\n") + 3)
+            + _loss_note(data[start:end], new))
 
 
 def _numbered(text, first, last):
