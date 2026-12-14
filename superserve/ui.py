@@ -891,6 +891,7 @@ HELP_SECTIONS = [
         ("models use <name>", "make a model the default (e.g. openai/gpt-5)"),
         ("models cloud <provider>", "list a cloud provider's models"),
         ("keys set <provider>", "save an API key for cloud models; keys lists them"),
+        ("providers add <name> <url>", "add any OpenAI-compatible service (or local server)"),
     ]),
     ("Sessions & settings", [
         ("sessions", "list saved chats"),

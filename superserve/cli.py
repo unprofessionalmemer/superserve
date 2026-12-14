@@ -461,16 +461,16 @@ def _accel_row(ui, table, models):
 
 def _cloud_model_row(ui, table, model):
     provider = providers.split(model)[0]
-    has_key = bool(providers.key_for(provider)[0])
+    has_key = providers.usable(provider)
     ui.check_row(table, has_key, "default model",
                  f"{model} ({providers.label(provider)}, cloud)"
                  + ("" if has_key else ": no API key"), f"superserve keys set {provider}")
 
 
 def _keys_row(ui, table):
-    have = [p for p, _l, key, _s in providers.summary() if key]
-    ui.check_row(table, None, "cloud keys", ", ".join(have) if have
-                 else "none (optional: superserve keys set openai)")
+    have = [p for p in providers.known() if providers.usable(p)]
+    ui.check_row(table, None, "cloud providers", ", ".join(have) if have
+                 else "none ready (optional: superserve keys set openai)")
 
 
 def _context_row(ui, table, running):
@@ -580,7 +580,7 @@ def cmd_models_use(args):
     name = args.name
     if providers.is_cloud(name):
         provider = providers.split(name)[0]
-        if not providers.key_for(provider)[0]:
+        if not providers.usable(provider):
             ui.console.print(f"[yellow]{providers.missing_key_message(name)}[/]")
     elif is_ollama_running():
         models = list_models()
@@ -836,7 +836,7 @@ def cmd_models_cloud(args):
     ui = _ui()
     provider = args.provider
     if not provider:
-        have = [p for p, _l, key, _s in providers.summary() if key]
+        have = [p for p in providers.known() if providers.usable(p)]
         if not have:
             ui.console.print("No cloud API keys yet. Add one with [bold]superserve keys set "
                              "<provider>[/] (" + ", ".join(providers.PROVIDERS) + ")")
@@ -909,13 +909,118 @@ def cmd_keys_set(args):
 
 def cmd_keys_remove(args):
     ui = _ui()
-    if providers.remove_key(args.provider):
+    if providers.forget_key(args.provider):
         ui.console.print(f"[green]✓[/] removed the saved {args.provider} key")
     else:
         ui.console.print(f"[dim]no saved key for {args.provider}[/]")
     _key, source = providers.key_for(args.provider)
     if source:
         ui.console.print(f"[yellow]{source} is still set in your environment.[/]")
+
+
+def cmd_providers(args):
+    """List the providers: built in and custom, with address and key state."""
+    ui = _ui()
+    from rich.markup import escape
+    from rich.table import Table
+    table = Table(box=None, padding=(0, 2), header_style="dim")
+    table.add_column("provider", style="bold")
+    table.add_column("address")
+    table.add_column("key")
+    table.add_column("images", justify="center")
+    for name in providers.known():
+        d = providers.describe(name)
+        if d["key"]:
+            key = f"[green]{d['key']}[/] [dim]{d['key_from']}[/]"
+        elif not d["needs_key"]:
+            key = "[dim]not needed[/]"
+        else:
+            key = "[dim]none[/]"
+        tag = "" if d["built_in"] and not d["custom"] else (
+            " [cyan](custom)[/]" if not d["built_in"] else " [cyan](changed)[/]")
+        url = escape(d["url"] or "")
+        if d["headers"]:
+            url += " [dim]+ " + ", ".join(d["headers"]) + "[/]"
+        table.add_row(name + tag, url, key, {True: "✓", False: "", None: "?"}[d["vision"]])
+    ui.console.print(table)
+    ui.console.print("[dim]add one: superserve providers add <name> <address> · "
+                     "use a model: superserve -m <provider>/<model>[/]")
+
+
+def _parse_headers(items):
+    out = {}
+    for item in items or []:
+        name, sep, value = item.partition(":")
+        if not sep:
+            name, sep, value = item.partition("=")
+        if not sep or not name.strip():
+            raise ValueError(f"a header looks like 'Name: value' (got {item!r})")
+        out[name.strip()] = value.strip()
+    return out
+
+
+def cmd_providers_add(args):
+    """Add an OpenAI-compatible service as a provider."""
+    ui = _ui()
+    key = args.key
+    no_key = args.no_key
+    if not key and not no_key and not args.key_env and not providers.key_for(args.name)[0] \
+            and sys.stdin.isatty():
+        import getpass
+        try:
+            key = getpass.getpass(f"{args.name} API key (hidden; Enter if it needs none): "
+                                  ).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(1)
+        no_key = not key
+    try:
+        name = providers.add_provider(args.name, args.url, key=key, label=args.label,
+                                      key_env=args.key_env, no_key=no_key,
+                                      vision=args.vision, headers=_parse_headers(args.header))
+    except ValueError as e:
+        ui.console.print(f"[red]{e}[/]")
+        raise SystemExit(1)
+    d = providers.describe(name)
+    what = "changed" if d["built_in"] else "added"
+    ui.console.print(f"[green]✓[/] {what} [bold]{name}[/] at {d['url']}"
+                     + (f" (key {d['key']})" if d["key"] else
+                        " (no key)" if not d["needs_key"] else ""))
+    if not providers.usable(name):
+        env = d["key_env"]
+        ui.console.print(f"[yellow]no key yet:[/] superserve keys set {name}"
+                         + (f" (or set {env[0]})" if env else ""))
+    ui.console.print(f"[dim]check it with: superserve providers test {name} · "
+                     f"use it: superserve -m {name}/<model>[/]")
+
+
+def cmd_providers_remove(args):
+    ui = _ui()
+    name = providers.canonical(args.name)
+    built_in = name in providers.PROVIDERS
+    if providers.remove_provider(name):
+        ui.console.print("[green]✓[/] " + (f"{name} is back to its usual address, and its "
+                                             "saved key is removed" if built_in
+                                             else f"removed {name} and its saved key"))
+    else:
+        ui.console.print(f"[dim]{name} isn't a custom provider" +
+                         (" (it's built in)" if built_in else "") + "[/]")
+
+
+def cmd_providers_test(args):
+    """Ask a provider for its models: shows the address and key work."""
+    ui = _ui()
+    name = providers.canonical(args.name)
+    try:
+        with ui.console.status(f"Asking {providers.label(name)}…", spinner="dots"):
+            ids = providers.list_models(name)
+    except (ValueError, RuntimeError) as e:
+        ui.console.print(f"[red]✗ {e}[/]")
+        raise SystemExit(1)
+    shown = ", ".join(ids[:8]) + (f", … ({len(ids)} in all)" if len(ids) > 8 else "")
+    ui.console.print(f"[green]✓[/] {providers.label(name)} works: {shown or 'no models listed'}")
+    if ids:
+        ui.console.print(f"[dim]use one: superserve -m {name}/{ids[0]}[/]")
 
 
 def _chat_options(p):
@@ -972,16 +1077,45 @@ def build_parser():
     mp.add_argument("provider", nargs="?")
     mp.set_defaults(func=cmd_models_cloud)
 
+    p = add("providers", cmd_providers,
+            "Cloud and custom model providers (any OpenAI-compatible service).")
+    vsub = p.add_subparsers(dest="providers_command", metavar="<action>")
+    vsub.add_parser("list", help="list providers (the default)").set_defaults(func=cmd_providers)
+    vp = vsub.add_parser("add", help="add a provider, or point a built-in one elsewhere",
+                         epilog="examples: superserve providers add together "
+                                "https://api.together.xyz/v1 · superserve providers add "
+                                "lmstudio http://localhost:1234/v1 --no-key")
+    vp.add_argument("name", help="what model names start with: <name>/<model>")
+    vp.add_argument("url", help="the API address, up to /v1 (before /chat/completions)")
+    vp.add_argument("--key", help="the API key (asked for, hidden, if left out)")
+    vp.add_argument("--no-key", action="store_true", help="it needs no key (a local server)")
+    vp.add_argument("--key-env", metavar="VAR", help="read the key from this environment "
+                                                     "variable")
+    vp.add_argument("--header", action="append", metavar="'Name: value'",
+                    help="send this header too (repeatable), e.g. 'api-key: …' for Azure")
+    vp.add_argument("--label", help="a display name")
+    look = vp.add_mutually_exclusive_group()
+    look.add_argument("--vision", dest="vision", action="store_true", default=None,
+                      help="its models can see images")
+    look.add_argument("--no-vision", dest="vision", action="store_false",
+                      help="its models can't see images (the default for new ones)")
+    vp.set_defaults(func=cmd_providers_add)
+    vp = vsub.add_parser("remove", help="remove a custom provider and its key")
+    vp.add_argument("name")
+    vp.set_defaults(func=cmd_providers_remove)
+    vp = vsub.add_parser("test", help="check that a provider's address and key work")
+    vp.add_argument("name")
+    vp.set_defaults(func=cmd_providers_test)
+
     p = add("keys", cmd_keys, "API keys for cloud models (OpenAI, Anthropic, Gemini, …).")
     ksub = p.add_subparsers(dest="keys_command", metavar="<action>")
     ksub.add_parser("list", help="show which providers have keys (the default)"
                     ).set_defaults(func=cmd_keys)
     kp = ksub.add_parser("set", help="save a key: " + ", ".join(providers.PROVIDERS)
-                         + ", or any OpenAI-compatible service with --url")
+                         + ", or a provider added with `providers add`")
     kp.add_argument("provider")
     kp.add_argument("key", nargs="?", help="the key (asked for, hidden, if left out)")
-    kp.add_argument("--url", help="address of another OpenAI-compatible service, "
-                                  "e.g. https://api.together.xyz/v1")
+    kp.add_argument("--url", help=argparse.SUPPRESS)  # older form of `providers add`
     kp.set_defaults(func=cmd_keys_set)
     kp = ksub.add_parser("remove", help="forget a saved key")
     kp.add_argument("provider")

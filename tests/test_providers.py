@@ -53,7 +53,7 @@ def test_environment_key_wins(monkeypatch):
 
 
 def test_unknown_provider_needs_an_address():
-    with pytest.raises(ValueError, match="--url"):
+    with pytest.raises(ValueError, match="providers add together"):
         providers.set_key("together", "k")
     providers.set_key("together", "tk-0000000000000", url="https://api.together.xyz/v1/")
     assert providers.split("together/llama") == ("together", "llama")
@@ -202,3 +202,78 @@ def test_cloud_helpers_leave_the_gpu_alone():
         with accel.Helpers(accel.profile("accelerated"), "http://main",
                            ["openai/gpt-5-mini"]) as helpers:
             assert helpers.host == "http://main"
+
+
+# -- custom providers --------------------------------------------------------------
+def test_a_local_server_needs_no_key():
+    providers.add_provider("lmstudio", "http://localhost:1234/v1/", no_key=True)
+    assert providers.is_cloud("lmstudio/qwen3-8b") and providers.usable("lmstudio")
+    url, headers, body = providers.route("", {"model": "lmstudio/qwen3-8b", "messages": []})
+    assert url == "http://localhost:1234/v1/chat/completions"
+    assert "Authorization" not in headers and body["model"] == "qwen3-8b"
+    providers.check("lmstudio/qwen3-8b")  # no error
+
+
+def test_custom_provider_headers_key_variable_label_and_vision(monkeypatch):
+    providers.add_provider("azure", "https://me.openai.azure.com/openai/v1",
+                           key_env="AZURE_OPENAI_KEY", label="Azure", vision=True,
+                           headers={"api-key": "az-0000000000000000"})
+    assert not providers.usable("azure")
+    monkeypatch.setenv("AZURE_OPENAI_KEY", "env-az-111111111111")
+    assert providers.key_for("azure") == ("env-az-111111111111", "AZURE_OPENAI_KEY")
+    _url, headers, _ = providers.route("", {"model": "azure/gpt-5", "messages": []})
+    assert headers["api-key"] == "az-0000000000000000"
+    assert headers["Authorization"] == "Bearer env-az-111111111111"
+    assert "vision" in providers.capabilities("azure/gpt-5")
+    d = providers.describe("azure")
+    assert d["label"] == "Azure" and d["headers"]["api-key"] != "az-0000000000000000"
+
+
+def test_a_built_in_provider_can_point_elsewhere_and_back():
+    providers.set_key("openai", "sk-test-1234567890abcd")
+    providers.add_provider("openai", "https://gateway.example/v1")
+    assert providers.route("", {"model": "openai/x", "messages": []})[0] == \
+        "https://gateway.example/v1/chat/completions"
+    assert providers.key_for("openai")[0] == "sk-test-1234567890abcd"  # key kept
+    assert providers.remove_provider("openai")
+    assert providers._url_of("openai") == "https://api.openai.com/v1"
+
+
+def test_bad_provider_definitions_are_refused():
+    for name, url in (("Bad Name", "https://x"), ("ok", "ftp://x"), ("a/b", "https://x")):
+        with pytest.raises(ValueError):
+            providers.add_provider(name, url)
+    with pytest.raises(ValueError):
+        providers.add_provider("ok", "https://x", headers={"bad header": "v"})
+
+
+def test_keys_remove_keeps_the_provider():
+    providers.add_provider("together", "https://api.together.xyz/v1", key="tk-0000000000000")
+    assert providers.forget_key("together")
+    assert "together" in providers.known() and not providers.usable("together")
+
+
+def test_providers_commands(capsys):
+    cli.main(["providers", "add", "lmstudio", "http://localhost:1234/v1", "--no-key"])
+    cli.main(["providers", "add", "corp", "https://llm.corp.example/v1", "--key",
+              "ck-secret-99999999999", "--header", "X-Team: tools", "--vision"])
+    cli.main(["providers"])
+    out = capsys.readouterr().out
+    assert "lmstudio" in out and "not needed" in out and "corp" in out
+    assert "ck-secret-99999999999" not in out and "X-Team" in out
+    body = json.dumps({"data": [{"id": "qwen3-8b"}]}).encode()
+    with mock.patch("urllib.request.urlopen", return_value=_Resp(body)):
+        cli.main(["providers", "test", "lmstudio"])
+    assert "works: qwen3-8b" in capsys.readouterr().out
+    cli.main(["providers", "remove", "corp"])
+    assert "corp" not in providers.known()
+
+
+def test_providers_add_asks_for_the_key_and_enter_means_none(monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    with mock.patch("getpass.getpass", return_value=""):
+        cli.main(["providers", "add", "vllm", "http://gpu-box:8000/v1"])
+    assert providers.usable("vllm") and not providers.needs_key("vllm")
+    with mock.patch("getpass.getpass", return_value="vk-000000000000000"):
+        cli.main(["providers", "add", "vllm2", "http://gpu-box:8001/v1"])
+    assert providers.key_for("vllm2")[0] == "vk-000000000000000"

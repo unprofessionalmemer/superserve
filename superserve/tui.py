@@ -1014,7 +1014,7 @@ class SuperServeApp(App):
         elif providers.is_cloud(self.session.model):
             provider = providers.split(self.session.model)[0]
             rows.append(("runs on", Text(f"{providers.label(provider)} (cloud)", style="cyan")))
-            if not providers.key_for(provider)[0]:
+            if not providers.usable(provider):
                 rows.append(("", Text(f"no key: superserve keys set {provider}", style="red")))
         else:
             rows.append(("status", Text("not loaded (loads on first message)", style="dim")))

@@ -7,9 +7,17 @@ just to another address with the key attached.
 
 Keys come from the provider's usual environment variable (OPENAI_API_KEY, ...)
 or from $XDG_CONFIG_HOME/superserve/keys.json, which only you can read
-(`superserve keys set openai`). Other OpenAI-compatible services can be added
-with a name and an address: `superserve keys set together --url https://...`.
+(`superserve keys set openai`).
+
+Custom providers are any other service that speaks the same format, such as
+Together, Azure, a company gateway, or a local LM Studio / llama.cpp / vLLM
+server: `superserve providers add NAME URL`. They are kept in keys.json too,
+with their address, optional key, key variable, extra headers and whether
+their models see images. Adding one with a built-in name (openai, ...) points
+that provider at another address, e.g. a proxy.
 """
+
+import re
 
 import json
 import os
@@ -75,10 +83,87 @@ def canonical(provider):
     return ALIASES.get(provider, provider)
 
 
+def _entry(provider):
+    entry = _stored().get(provider)
+    return entry if isinstance(entry, dict) else {}
+
+
+def is_custom(provider):
+    """Added by the user (not built in), or a built-in one given another address."""
+    return bool(_entry(canonical(provider)).get("url"))
+
+
 def known():
     """Every provider a model name can start with: built in, then added ones."""
     return list(PROVIDERS) + [p for p, v in _stored().items()
                               if p not in PROVIDERS and isinstance(v, dict) and v.get("url")]
+
+
+_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
+_HEADER = re.compile(r"^[A-Za-z0-9-]+$")
+
+
+def add_provider(name, url, key=None, label=None, key_env=None, no_key=False,
+                 vision=None, headers=None):
+    """Add (or change) a custom provider. Returns its name. Settings not
+    given are kept from an earlier definition."""
+    name = canonical(name)
+    if not _NAME.match(name or ""):
+        raise ValueError(f"{name!r} isn't a usable provider name: use lowercase letters, "
+                         "digits, - _ or .")
+    url = (url or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"the address must start with http:// or https:// (got {url!r})")
+    for k, _v in (headers or {}).items():
+        if not _HEADER.match(k):
+            raise ValueError(f"{k!r} isn't a usable header name")
+    data = _stored()
+    entry = dict(data.get(name) or {})
+    entry["url"] = url
+    if key:
+        entry["key"] = key.strip()
+    if label:
+        entry["label"] = label
+    if key_env:
+        entry["key_env"] = key_env.strip()
+    if no_key:
+        entry["no_key"] = True
+        entry.pop("key", None)
+    elif key or key_env:
+        entry.pop("no_key", None)
+    if vision is not None:
+        entry["vision"] = bool(vision)
+    if headers:
+        entry["headers"] = {**entry.get("headers", {}), **headers}
+    data[name] = entry
+    _write(data)
+    return name
+
+
+def remove_provider(name):
+    """Forget a custom provider and its key (a built-in one goes back to its
+    usual address). False if there was nothing to remove."""
+    return remove_key(name)
+
+
+def describe(provider):
+    """What `providers` lists about one provider; header values are masked."""
+    provider = canonical(provider)
+    entry = _entry(provider)
+    key, source = key_for(provider)
+    return {
+        "name": provider,
+        "label": label(provider),
+        "url": _url_of(provider),
+        "built_in": provider in PROVIDERS,
+        "custom": bool(entry.get("url")),
+        "key": mask(key) if key else None,
+        "key_from": source,
+        "needs_key": needs_key(provider),
+        "key_env": env_vars(provider),
+        "vision": _sees(provider),
+        "headers": {k: mask(v) for k, v in (entry.get("headers") or {}).items()},
+    }
 
 
 def set_key(provider, key, url=None):
@@ -87,19 +172,36 @@ def set_key(provider, key, url=None):
         raise ValueError(f"{provider!r} isn't a usable provider name")
     if provider not in PROVIDERS and not url and not _url_of(provider):
         raise ValueError(f"{provider} isn't a provider SuperServe knows "
-                         f"({', '.join(PROVIDERS)}); for another OpenAI-compatible service "
-                         f"give its address with --url")
+                         f"({', '.join(known())}); add another OpenAI-compatible service "
+                         f"with: superserve providers add {provider} <address>")
     if url and not url.startswith(("http://", "https://")):
         raise ValueError(f"the address must start with https:// (got {url!r})")
     data = _stored()
     entry = dict(data.get(provider) or {})
     if key:
         entry["key"] = key.strip()
+        entry.pop("no_key", None)
     if url:
         entry["url"] = url.rstrip("/")
     data[provider] = entry
     _write(data)
     return provider
+
+
+def forget_key(provider):
+    """Drop only the saved key, keeping a custom provider's other settings."""
+    provider = canonical(provider)
+    data = _stored()
+    entry = data.get(provider)
+    if not isinstance(entry, dict) or "key" not in entry:
+        return False
+    del entry["key"]
+    if entry:
+        data[provider] = entry
+    else:
+        del data[provider]
+    _write(data)
+    return True
 
 
 def remove_key(provider):
@@ -115,11 +217,20 @@ def remove_key(provider):
 def key_for(provider):
     """(key, where it came from) or (None, None)."""
     provider = canonical(provider)
-    for var in PROVIDERS.get(provider, (None, ()))[1]:
+    for var in env_vars(provider):
         if os.environ.get(var):
             return os.environ[var].strip(), var
-    key = (_stored().get(provider) or {}).get("key")
+    key = _entry(provider).get("key")
     return (key, "keys.json") if key else (None, None)
+
+
+def needs_key(provider):
+    """False for a provider added with --no-key (a local server, say)."""
+    return not _entry(canonical(provider)).get("no_key")
+
+
+def usable(provider):
+    return not needs_key(provider) or bool(key_for(provider)[0])
 
 
 def mask(key):
@@ -129,18 +240,22 @@ def mask(key):
 
 
 def _url_of(provider):
-    entry = _stored().get(provider) or {}
+    entry = _entry(provider)
     if entry.get("url"):
         return entry["url"]
     return PROVIDERS[provider][0] if provider in PROVIDERS else None
 
 
 def label(provider):
+    custom = _entry(provider).get("label")
+    if custom:
+        return custom
     return PROVIDERS[provider][2] if provider in PROVIDERS else provider
 
 
 def env_vars(provider):
-    return PROVIDERS.get(provider, (None, ()))[1]
+    own = _entry(provider).get("key_env")
+    return ((own,) if own else ()) + tuple(PROVIDERS.get(provider, (None, ()))[1])
 
 
 def summary():
@@ -184,18 +299,19 @@ def missing_key_message(model):
 def check(model):
     """Raise KeyMissing if a cloud model has no key."""
     provider, _ = split(model)
-    if provider and not key_for(provider)[0]:
+    if provider and not usable(provider):
         raise KeyMissing(missing_key_message(model))
 
 
 def headers(provider):
     key, _ = key_for(provider)
-    out = {"Authorization": f"Bearer {key}"}
-    if provider == "anthropic":
+    out = {"Authorization": f"Bearer {key}"} if key else {}
+    if provider == "anthropic" and key:
         out["x-api-key"] = key
         out["anthropic-version"] = "2023-06-01"
     if provider == "openrouter":
         out["X-Title"] = "SuperServe"
+    out.update(_entry(provider).get("headers") or {})
     return out
 
 
@@ -214,7 +330,7 @@ def route(url, payload):
     provider, name = split(payload.get("model"))
     if provider is None:
         return url, {}, payload
-    if not key_for(provider)[0]:
+    if not usable(provider):
         raise KeyMissing(missing_key_message(payload["model"]))
     body = {k: v for k, v in payload.items() if k in _PAYLOAD_FIELDS}
     body["model"] = name
@@ -246,16 +362,23 @@ def _openrouter_sees(name):
     return bool(_VISION["models"].get(name))
 
 
+def _sees(provider, name=None):
+    own = _entry(provider).get("vision")
+    if own is not None:
+        return own
+    sees = PROVIDERS.get(provider, (None, None, None, False))[3]
+    if sees is None and provider == "openrouter":
+        return _openrouter_sees(name) if name else None
+    return bool(sees)
+
+
 def capabilities(model):
     """Like Ollama's capability list. Cloud models use tools and do their own
     reasoning (so they aren't asked for a written plan); whether they see
     images depends on the provider."""
     provider, name = split(model)
     caps = ["completion", "tools", "thinking"]
-    sees = PROVIDERS.get(provider, (None, None, None, False))[3]
-    if sees is None and provider == "openrouter":
-        sees = _openrouter_sees(name)
-    if sees:
+    if _sees(provider, name):
         caps.append("vision")
     return caps
 
@@ -265,7 +388,7 @@ def list_models(provider, timeout=10):
     provider = canonical(provider)
     if provider not in known():
         raise ValueError(f"unknown provider {provider!r} (known: {', '.join(known())})")
-    if not key_for(provider)[0]:
+    if not usable(provider):
         raise KeyMissing(f"no {label(provider)} API key: superserve keys set {provider}")
     req = urllib.request.Request(f"{_url_of(provider)}/models", headers=headers(provider))
     try:

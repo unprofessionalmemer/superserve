@@ -92,8 +92,9 @@ Models
 
 Cloud keys
   superserve keys            which cloud providers have API keys
-  superserve keys set P      save a key (asked for hidden); --url for others
+  superserve keys set P      save a key (asked for hidden)
   superserve keys remove P   forget a saved key
+  superserve providers       list providers; add / remove / test custom ones
 
 Sessions & settings
   superserve sessions        list saved chats (--all for every folder)
@@ -512,12 +513,44 @@ In a chat, `/model openai/gpt-5` switches the current conversation.
 | Mistral      | `mistral/…`    | `MISTRAL_API_KEY`                 |
 | xAI          | `xai/…`        | `XAI_API_KEY`                     |
 
-Any other OpenAI-compatible service works too:
-`superserve keys set together --url https://api.together.xyz/v1`, then
-`superserve -m together/<model>`.
+#### Custom providers
 
-- **Keys:** they're saved in `~/.config/superserve/keys.json`, which only you
-  can read, and are only ever sent to their own provider. `superserve keys`
+Any other service that speaks the OpenAI chat format can be added as a
+provider. That includes hosted ones (Together, Fireworks, Azure, a company
+gateway) and servers on your own machine or network (LM Studio, llama.cpp,
+vLLM).
+
+```bash
+superserve providers add together https://api.together.xyz/v1   # asks for the key
+superserve providers add lmstudio http://localhost:1234/v1 --no-key
+superserve providers test lmstudio       # checks the address and key, lists models
+superserve -m lmstudio/qwen3-8b
+```
+
+The address is the part before `/chat/completions`, usually ending in `/v1`.
+Options for `providers add`:
+
+| Option                   | What it does                                          |
+|--------------------------|-------------------------------------------------------|
+| `--key KEY`              | the API key (otherwise it's asked for, hidden; press Enter if it needs none) |
+| `--no-key`               | it needs no key, e.g. a local server                  |
+| `--key-env VAR`          | read the key from this environment variable           |
+| `--header 'Name: value'` | send an extra header with every request (repeatable), e.g. `'api-key: …'` for Azure |
+| `--vision`               | its models can see images, so references go to them directly |
+| `--label NAME`           | the name shown in SuperServe                          |
+
+- **List:** `superserve providers` shows every provider with its address, key
+  state and image support; keys and header values are never shown whole.
+- **Change:** run `providers add` again with the same name; settings you leave
+  out are kept.
+- **Built-in providers:** adding one with a built-in name, e.g.
+  `superserve providers add openai https://gateway.example/v1`, sends that
+  provider's requests through another address, such as a proxy.
+- **Remove:** `superserve providers remove <name>` removes a custom provider
+  and its key, or puts a built-in one back to its usual address.
+
+- **Keys:** they're saved in `~/.config/superserve/keys.json` (custom provider
+  settings too), which only you can read, and are only ever sent to their own provider. `superserve keys`
   shows the first and last few characters, never the whole key. A key in the
   environment is used instead of a saved one.
 - **Cost:** cloud models are billed by the provider, per token.

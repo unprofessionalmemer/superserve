@@ -1782,9 +1782,9 @@ def _handle_slash(cmd, session, say=None):
             say(f"  model: [bold]{session.model}[/]")
             if models:
                 say("  [dim]installed:[/] " + ", ".join(models))
-            cloud = [p for p, _label, key, _src in providers.summary() if key]
+            cloud = [p for p in providers.known() if providers.usable(p)]
             if cloud:
-                say("  [dim]cloud (keys set):[/] " + ", ".join(f"{p}/…" for p in cloud))
+                say("  [dim]providers ready:[/] " + ", ".join(f"{p}/…" for p in cloud))
             say("  [dim]switch with /model <name>, or /model openai/gpt-5 for a cloud "
                 "model (superserve keys set openai)[/]")
             return
