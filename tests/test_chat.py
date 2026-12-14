@@ -367,7 +367,7 @@ def test_plan_prompt_only_for_models_that_dont_reason(monkeypatch):
 def test_reasons_natively_reads_capabilities(monkeypatch):
     import io, json as _json
     fresh = chat
-    monkeypatch.setattr(chat, "_REASONS", {})
+    monkeypatch.setattr(chat, "_CAPS", {})
     real = chat.reasons_natively
     caps = {"ornith:9b": ["completion", "tools", "thinking"], "qwen2.5-coder:14b": ["completion", "tools"]}
     calls = []

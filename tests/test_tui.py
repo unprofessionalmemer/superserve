@@ -398,3 +398,55 @@ def test_resumed_chat_folds_code_too():
         await pilot.pause(0.2)
         assert not app.query_one(tui.CodeBlock).expanded
     _run([], t)
+
+
+def test_ctrl_r_adds_a_reference_that_goes_with_the_next_message(tmp_path):
+    from superserve import references
+    from tests.test_references import png
+    shot = tmp_path / "s.png"
+    shot.write_bytes(png(8, 6))
+    sent = []
+
+    async def t(pilot, app):
+        refs = app.query_one("#refs", Static)
+        assert refs.has_class("empty")
+        with mock.patch.object(references, "grab_clipboard",
+                               lambda: (png(8, 6), "image/png", "clipboard")), \
+             mock.patch.object(chat, "sees_images", lambda host, model: True):
+            await pilot.press("ctrl+r")
+            await _until(pilot, lambda: not refs.has_class("empty"))
+            assert "1: clipboard, PNG 8×6" in _plain(refs)
+            await _send(pilot, app, "")  # a reference alone can be sent
+            await _until(pilot, lambda: not app.running and len(sent) == 1)
+        assert refs.has_class("empty") and app.session.references == []
+        assert "⎘ reference 1: clipboard, PNG 8×6" in _texts(app)
+        first = app.session.history[1]
+        assert first["content"] == "(see the reference)" and first["references"][0]["width"] == 8
+        assert sent[0]["messages"][1]["content"][1]["type"] == "image_url"
+
+    def fake_open(url, payload):
+        sent.append(payload)
+        return _text_reply("I see it.")
+
+    async def main():
+        with mock.patch.object(chat, "_open", fake_open), \
+             mock.patch.object(chat, "model_runtime", lambda host, model: RUNTIME):
+            app = tui.SuperServeApp("test-model", "http://h", system="sys")
+            async with app.run_test(size=(120, 40)) as pilot:
+                await t(pilot, app)
+    asyncio.run(main())
+
+
+def test_ctrl_r_with_nothing_on_the_clipboard_says_so():
+    from superserve import references
+
+    async def t(pilot, app):
+        def empty():
+            raise references.RefError("there's no image on the clipboard")
+        with mock.patch.object(references, "grab_clipboard", empty), \
+             mock.patch.object(app, "notify") as notify:
+            await pilot.press("ctrl+r")
+            await _until(pilot, lambda: notify.called)
+        assert "no image on the clipboard" in notify.call_args.args[0]
+        assert app.session.references == []
+    _run([], t)

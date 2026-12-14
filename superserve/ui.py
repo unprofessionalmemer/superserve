@@ -178,12 +178,26 @@ def _markdown(text):
     return _Trimmed(Padding(Markdown(text, code_theme="monokai"), (0, 0, 0, 2)))
 
 
+IMAGE_ENDINGS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+
+
+def image_read_summary(output):
+    """'image read by mimo-v2.6' for the read tool on an image, else None."""
+    first = (output or "").split("\n", 1)[0]
+    if " is an image (" in first and " read it:" in first:
+        return "image (" + first.split(" is an image (", 1)[1].split(")", 1)[0] + \
+            ") read by " + first.rsplit(" read it:", 1)[0].rsplit(" ", 1)[-1]
+    return None
+
+
 def _summarize_args(name, args):
     """One-line summary of a tool call's arguments for the activity line."""
     if name == "bash":
         return " ".join(str(args.get("command", "")).split())
     if name in ("read", "ls"):
-        return short_path(args.get("path", "."))
+        path = short_path(args.get("path", "."))
+        image = str(args.get("path", "")).lower().endswith(IMAGE_ENDINGS)
+        return f"{path}  (image)" if name == "read" and image else path
     if name == "write":
         n = str(args.get("content", "")).count("\n") + 1
         return f"{short_path(args.get('path', ''))}  ({n} line{'' if n == 1 else 's'})"
@@ -193,6 +207,7 @@ def _summarize_args(name, args):
         return accel_summary(args)
     if name == "web_search":
         return " ".join(str(args.get("query", "")).split())
+
     if name in ("web_fetch", "open_url"):
         offset = args.get("offset")
         return str(args.get("url", "")) + (f"  (from {offset})" if offset else "")
@@ -405,7 +420,9 @@ class RichRenderer:
                                     style="green" if ok else "red"),
                                overflow="ellipsis", no_wrap=True)
             return
-        if name == "read" and ok and lines:
+        if name == "read" and ok and image_read_summary(output):
+            summary = image_read_summary(output)
+        elif name == "read" and ok and lines:
             summary = f"read {max(len(lines) - 1, 0)} lines"
         elif name in ("web_search", "web_fetch") and ok and lines:
             summary = web_result_summary(name, output)
@@ -666,6 +683,7 @@ SLASH_COMMANDS = {
     "/model": "show or switch the model: /model [name]",
     "/auto": "toggle asking before commands and file changes",
     "/accel": "accelerated generation: /accel [regular|accelerated|turbo|workflows]",
+    "/ref": "add an image from the clipboard to your next message: /ref [file|clear|list]",
     "/clear": "start a fresh conversation",
     "/sessions": "list saved conversations",
     "/resume": "continue a saved conversation: /resume <id>",

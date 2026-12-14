@@ -146,7 +146,8 @@ The bottom bar shows what is happening right now (`loading the model`,
 `thinking`, `writing · 8.7 tok/s`, `waiting for your answer`) and the context
 meter. Keys: **Enter** send · **Alt+Enter / Ctrl+J** new line · **↑ / ↓**
 earlier messages · **Esc** (or Ctrl+C) stop the reply · **Ctrl+T** toggle
-auto-approve · **Ctrl+L** new chat · **Ctrl+Q** quit.
+auto-approve · **Ctrl+R** add a reference (an image from the clipboard) ·
+**Ctrl+L** new chat · **Ctrl+Q** quit.
 
 `superserve --inline` (or `superserve config set interface inline`) gives the
 chat that scrolls in the terminal instead, which suits SSH sessions and small
@@ -157,7 +158,7 @@ windows. It shows the same numbers in a line under each reply:
 ```
 
 Both chats work the same way otherwise. The chat is a **full coding agent**, not just a chat. It talks to the local
-model with a tool set — `bash`, `read`, `write`, `edit`, `ls`, `ask_user`,
+model with a tool set — `bash`, `read` (images too), `write`, `edit`, `ls`, `ask_user`,
 `web_search` and `web_fetch` — so it can run commands, browse and edit files,
 look things up online, and answer in text, like pi but without pi involved. `edit` replaces one exact snippet in a file, so the model can change a
 few lines without rewriting (and possibly mangling) the whole file.
@@ -244,6 +245,29 @@ and `web_fetch` reads a page as plain text (long pages in pieces).
 - Turn it off with `superserve config set web false`. Only your search
   words and the pages it opens are sent anywhere; your code isn't.
 
+### References
+
+A **reference** is an image you give the agent: a screenshot of an error, a
+design to copy, a diagram. Copy the image (or take a screenshot to the
+clipboard), then press **Ctrl+R** in the full-screen chat, or type `/ref` in
+either chat. It goes with your next message, and you can add several.
+
+- `/ref` takes the image on the clipboard; `/ref path/to/image.png` adds a
+  file instead; `/ref list` shows what's waiting; `/ref clear` removes them.
+- The clipboard is read with `wl-paste` on Wayland (the `wl-clipboard`
+  package), `xclip` on X11, and `osascript` on macOS, which is built in.
+  An image file copied in a file manager works too.
+- PNG, JPEG, GIF, WebP and BMP, up to 20 MB. Images are kept under
+  `~/.local/share/superserve/references/`, and saved chats only name them.
+- **Models that can't see** (ornith, qwen2.5-coder) get a detailed
+  description instead: `mimo-v2.6` (the `vision_model` setting) reads each
+  reference once, writing out every bit of text in it exactly, and the
+  layout and colors. Ollama swaps the two models on the GPU, which takes
+  10–20 s. A model that can see images (Ollama lists it with the "vision"
+  capability) gets the image itself.
+- The agent can read image files in your project too: `read` on a `.png`
+  returns what the vision model sees in it.
+
 ### Thinking
 
 While the model works, the chat shows `⠋ thinking 4s` where its reply will
@@ -285,6 +309,7 @@ declined rather than run unattended.
 | `web`          | `true`              | let the agent search the internet and read pages |
 | `search_url`   | (empty)             | a SearXNG server for full web search          |
 | `think`        | `true`              | ask the model for a short plan, shown as its thinking |
+| `vision_model` | `mimo-v2.6`         | reads references for a model that can't see images |
 
 ## Accelerated generation
 

@@ -45,6 +45,7 @@ KEYS_HELP = (
     ("Ctrl+B", "show / hide the side panel"),
     ("Ctrl+T", "toggle auto-approve"),
     ("Ctrl+L", "new conversation"),
+    ("Ctrl+R", "add the image on the clipboard as a reference (/ref)"),
     ("Ctrl+Q", "quit (Ctrl+D on an empty line too)"),
 )
 
@@ -149,9 +150,12 @@ class TuiAsk:
 # ---------------------------------------------------------------------------
 
 class UserMessage(Static):
-    def __init__(self, text):
+    def __init__(self, text, refs=()):
+        from . import references
         t = Text("› ", style="bold cyan")
         t.append(text)
+        for n, ref in enumerate(refs or (), 1):
+            t.append(f"\n  ⎘ reference {references.label(ref, n)}", style="dim cyan")
         super().__init__(t, classes="user")
 
 
@@ -342,6 +346,8 @@ def _result_summary(name, ok, output):
         return ui.answers_summary(output), "cyan"
     if name == "accelgen":
         return ui.accel_result_summary(output), ("dim" if ok else "red")
+    if name == "read" and ok and ui.image_read_summary(output):
+        return ui.image_read_summary(output), "dim"
     if name == "read" and ok and lines:
         return f"read {max(len(lines) - 1, 0)} lines", "dim"
     if name in ("web_search", "web_fetch") and ok and lines:
@@ -397,7 +403,7 @@ class ChatInput(TextArea):
             event.stop()
             event.prevent_default()
             text = self.text
-            if text.strip():
+            if text.strip() or getattr(self.app, "has_references", lambda: False)():
                 self.post_message(self.Submitted(text))
             return
         row, _ = self.cursor_location
@@ -777,6 +783,8 @@ class SuperServeApp(App):
     ChatInput { height: auto; max-height: 9; padding: 0 1; background: transparent;
                 border-bottom: heavy #8a8a8a; border-subtitle-align: right; }
     #edge { height: 1; }
+    #refs { height: auto; padding: 0 1; color: $text-muted; }
+    #refs.empty { display: none; }
     #statusbar { height: 1; background: $boost; }
     #status-left { width: 1fr; padding: 0 1; }
     #status-right { width: auto; padding: 0 1; }
@@ -810,6 +818,7 @@ class SuperServeApp(App):
         Binding("ctrl+b", "toggle_panel", "Panel"),
         Binding("ctrl+t", "toggle_auto", "Auto-approve"),
         Binding("ctrl+l", "new_chat", "New chat"),
+        Binding("ctrl+r", "add_reference", "Reference", priority=True),
         Binding("ctrl+g", "cycle_profile", "Speed profile"),
     ]
 
@@ -861,6 +870,7 @@ class SuperServeApp(App):
                 yield Static(classes="panel", id="p-activity")
                 yield Static(classes="panel", id="p-files")
         with Vertical(id="composer"):
+            yield Static(id="refs")
             yield Static(id="hints")
             yield Static(id="edge")
             yield ChatInput(self.history, id="input")
@@ -889,6 +899,7 @@ class SuperServeApp(App):
         if self.size.width < 100:
             self.query_one("#side").add_class("hidden")
         self.chat_log.mount(Note(self._welcome(), "welcome"))
+        self._show_references()
         if self.resume:
             self._render_history(self.session.history)
         self.set_interval(0.05, self._drain)
@@ -1349,8 +1360,38 @@ class SuperServeApp(App):
                 return
         hints.remove_class("shown")
 
+    def has_references(self):
+        return bool(self.session.references)
+
+    def _show_references(self):
+        from . import references
+        refs = self.session.references
+        box = self._w("refs")
+        if not refs:
+            box.update("")
+            box.add_class("empty")
+            return
+        t = Text()
+        for n, ref in enumerate(refs, 1):
+            t.append(f"⎘ {references.label(ref, n)}   ", style="cyan")
+        t.append("goes with your next message · Ctrl+R add another · /ref clear", style="dim")
+        box.update(t)
+        box.remove_class("empty")
+
+    @work(thread=True, exclusive=True, group="clipboard")
+    def action_add_reference(self):
+        from . import references
+        try:
+            ref = self.session.add_reference()
+        except references.RefError as e:
+            self.call_from_thread(self.notify, f"Couldn't add a reference: {e}",
+                                  severity="warning")
+            return
+        self.call_from_thread(self._show_references)
+        self.call_from_thread(self.notify, f"Reference {references.label(ref, len(self.session.references))} added")
+
     async def on_chat_input_submitted(self, message: ChatInput.Submitted):
-        text = message.text.strip()
+        text = message.text.strip() or ("(see the reference)" if self.session.references else "")
         if self.running:
             self.notify("SuperServe is still answering. Press Esc to stop it first.",
                         severity="warning")
@@ -1367,10 +1408,12 @@ class SuperServeApp(App):
             await self._slash(text)
             return
         self.current_md = None
-        await self.chat_log.mount(UserMessage(text))
+        message = self.session.user_message(text)
+        self._show_references()
+        await self.chat_log.mount(UserMessage(text, message.get("references")))
         self.chat_log.scroll_end(animate=False)
         self.chat_log.anchor()
-        self.run_agent(text)
+        self.run_agent(message)
 
     async def _slash(self, text):
         name = text.split()[0].lower()
@@ -1395,6 +1438,8 @@ class SuperServeApp(App):
             await self.chat_log.mount(Note(n))
         if name in ("/accel", "/resume", "/clear"):
             self._profile_changed()
+        if name in ("/ref", "/reference", "/references"):
+            self._show_references()
         self.refresh_details()
         self.poll_runtime()
 
@@ -1418,7 +1463,7 @@ class SuperServeApp(App):
             if role == "user":
                 if str(m.get("content", "")).startswith(chat.AUTO_PREFIX):
                     continue  # SuperServe's own reminder to the model
-                self.chat_log.mount(UserMessage(str(m.get("content", ""))))
+                self.chat_log.mount(UserMessage(str(m.get("content", "")), m.get("references")))
             elif role == "assistant":
                 for tc in m.get("tool_calls") or []:
                     fn = tc.get("function") or {}
@@ -1449,10 +1494,10 @@ class SuperServeApp(App):
         self.chat_log.scroll_end(animate=False)
 
     @work(thread=True, exclusive=True, group="agent")
-    def run_agent(self, text):
+    def run_agent(self, message):
         session = self.session
         before = len(session.history)
-        session.history.append({"role": "user", "content": text})
+        session.history.append(message)
         self.cancel = chat.Cancel()
         self.running = True
         out = TuiRenderer(self)

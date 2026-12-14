@@ -27,6 +27,8 @@ SETTINGS = {
     "web": (True, "let the agent search the internet and read web pages"),
     "search_url": ("", "a SearXNG server for full web search, e.g. http://localhost:8888 "
                        "(empty: Stack Overflow, MDN, Wikipedia and DuckDuckGo answers)"),
+    "vision_model": ("mimo-v2.6", "the model that reads references (images) for a model "
+                     "that can't see"),
     "think": (True, "the model writes a short plan before acting, shown as its thinking "
                     "(a little slower)"),
 }

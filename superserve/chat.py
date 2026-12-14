@@ -111,10 +111,14 @@ def _c(*codes):
 
 
 def _make_request(model, messages, tools_enabled, stream=True, allowed=None, extra=(),
-                  max_tokens=None):
+                  max_tokens=None, sees_images=False):
     """Build the request payload sent to Ollama's OpenAI-compatible API.
     `allowed` limits the tools offered (by name); `extra` adds definitions;
     `max_tokens` caps the length of the reply."""
+    if any(m.get("references") for m in messages):
+        from . import references
+        messages = [references.wire(m, sees_images) if m.get("references") else m
+                    for m in messages]
     payload = {"model": model, "messages": messages, "stream": stream}
     if max_tokens:
         payload["max_tokens"] = max_tokens
@@ -556,26 +560,37 @@ def merge_stats(total, step):
     return merged
 
 
-_REASONS = {}
+_CAPS = {}
 
 
-def reasons_natively(host, model):
-    """True if Ollama says the model thinks by itself ("thinking" capability),
-    so it needn't be asked for a plan in <think> tags. False if unknown; an
-    unreachable server is asked again after a minute."""
+def model_capabilities(host, model):
+    """What Ollama says the model can do ("tools", "thinking", "vision", ...).
+    Cached; empty if unknown, and an unreachable server is asked again after
+    a minute."""
     key = (host, model)
-    known, when = _REASONS.get(key, (None, 0.0))
-    if known is not None or time.time() - when < 60:
-        return bool(known)
+    caps, when = _CAPS.get(key, (None, 0.0))
+    if caps is not None or time.time() - when < 60:
+        return caps or []
     try:
         req = urllib.request.Request(f"{host}/api/show", json.dumps({"model": model}).encode(),
                                      {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=3) as resp:
             caps = json.loads(resp.read().decode()).get("capabilities") or []
-        _REASONS[key] = ("thinking" in caps, 0.0)
+        _CAPS[key] = (list(caps), 0.0)
     except Exception:
-        _REASONS[key] = (None, time.time())
-    return bool(_REASONS[key][0])
+        _CAPS[key] = (None, time.time())
+    return _CAPS[key][0] or []
+
+
+def reasons_natively(host, model):
+    """True if the model thinks by itself, so it needn't be asked for a plan
+    in <think> tags."""
+    return "thinking" in model_capabilities(host, model)
+
+
+def sees_images(host, model):
+    """True if the model can look at images itself."""
+    return "vision" in model_capabilities(host, model)
 
 
 def model_runtime(host, model):
@@ -1338,12 +1353,17 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
     ran = set()  # commands carried out from replies: never twice in a turn
     changed = set()  # files changed this turn, checked when the model says it's done
     checks, reported = 0, set()
+    sees = False
+    if any(m.get("references") for m in history):
+        from . import references
+        sees = sees_images(host, model)
+        references.prepare(history, host, sees, out, cancel)
     for _ in range(MAX_AGENT_TURNS):
         if out:
             out.wait("thinking")
         response = _stream_chat(f"{host}/v1/chat/completions",
                                 _make_request(model, history, True, allowed=known, extra=extra,
-                                              max_tokens=max_tokens),
+                                              max_tokens=max_tokens, sees_images=sees),
                                 on_text, on_hold, on_progress, cancel, on_reason)
         turn = merge_stats(turn, response.get("_stats") or {})
         if stats is not None:
@@ -1515,7 +1535,7 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                     cancel.check()
                 if out:
                     out.wait(f"running {name}")
-                ok, output = tools.run_tool(name, args)
+                ok, output = _run_tool(host, name, args, cancel)
                 if out:
                     out.tool_result(name, ok, output)
             else:
@@ -1579,6 +1599,7 @@ class ChatSession:
         self.system = system
         self.confirm = confirm or make_confirm(auto_approve)
         self.history = []
+        self.references = []  # images waiting to go with the next message
         self.id = None
         self.reset()
 
@@ -1634,6 +1655,26 @@ class ChatSession:
         if record.get("accel") in accel.PROFILES:
             self.profile = record["accel"]
         self.sync_system()
+
+    def add_reference(self, path=None):
+        """Add an image from the clipboard (or a file) to the next message.
+        Returns the reference; raises references.RefError if there's none."""
+        from . import references
+        path = path.strip().strip("'\"") if path else None
+        if path and not os.path.isabs(os.path.expanduser(path)):
+            path = os.path.join(self.cwd, path)
+        ref = references.from_file(path) if path else references.from_clipboard()
+        if any(r["path"] == ref["path"] for r in self.references):
+            raise references.RefError("that image is already a reference for your next message")
+        self.references.append(ref)
+        return ref
+
+    def user_message(self, text):
+        """The user's message, with the references waiting for it."""
+        message = {"role": "user", "content": text}
+        if self.references:
+            message["references"], self.references = self.references, []
+        return message
 
     def save(self):
         from . import config
@@ -1740,6 +1781,30 @@ def _handle_slash(cmd, session, say=None):
     if c == "/accel":
         _accel_command(session, rest, say)
         return
+    if c in ("/ref", "/reference", "/references"):
+        from rich.markup import escape
+        from . import references
+        if rest and rest[0].lower() in ("clear", "none", "remove"):
+            n = len(session.references)
+            session.references = []
+            say(f"  [dim]removed {n} reference{'s' * (n != 1)}[/]" if n else
+                "  [dim]no references to remove[/]")
+            return
+        if rest and rest[0].lower() in ("list", "show"):
+            if not session.references:
+                say("  [dim]no references yet: copy an image and use /ref (or Ctrl+R)[/]")
+            for n, ref in enumerate(session.references, 1):
+                say(f"  ⎘ reference {escape(references.label(ref, n))}")
+            return
+        try:
+            ref = session.add_reference(" ".join(rest) if rest else None)
+        except references.RefError as e:
+            say(f"  [red]couldn't add a reference: {escape(str(e))}[/]")
+            return
+        n = len(session.references)
+        say(f"  ⎘ reference {escape(references.label(ref, n))} added: it goes with your next "
+            "message [dim](/ref clear to remove)[/]")
+        return
     if c == "/sessions":
         from . import config
         found = config.list_sessions(limit=15)
@@ -1827,6 +1892,20 @@ def _url_known(url, history):
         if m.get("role") in ("user", "tool") and url in str(m.get("content") or ""):
             return True
     return False
+
+
+def _run_tool(host, name, args, cancel=None):
+    """Run a tool; an image file given to read is read by a vision model."""
+    from . import references
+    if name == "read" and isinstance(args, dict) and references.is_image_path(args.get("path")):
+        path = os.path.expanduser(str(args["path"]))
+        if not os.path.isabs(path):
+            path = os.path.abspath(path)
+        try:
+            return True, references.describe_file(host, path, cancel=cancel)
+        except references.RefError as e:
+            return False, f"Error: {e}"
+    return tools.run_tool(name, args)
 
 
 def _carry_out(actions, history, confirm, out, cancel):
@@ -2004,6 +2083,8 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
             continue
 
         text = text.strip()
+        if not text and session.references:
+            text = "(see the reference)"
         if not text:
             continue
         if text.startswith("/"):
@@ -2014,7 +2095,7 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
             continue
 
         before = len(session.history)
-        session.history.append({"role": "user", "content": text})
+        session.history.append(session.user_message(text))
         out = ui.RichRenderer()
         turn_stats = {}
         try:
