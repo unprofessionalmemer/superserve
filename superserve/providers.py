@@ -37,7 +37,14 @@ PROVIDERS = {
     "deepseek": ("https://api.deepseek.com/v1", ("DEEPSEEK_API_KEY",), "DeepSeek", False),
     "mistral": ("https://api.mistral.ai/v1", ("MISTRAL_API_KEY",), "Mistral", False),
     "xai": ("https://api.x.ai/v1", ("XAI_API_KEY",), "xAI", True),
+    "freegate": ("https://api.firesafety.men/v1", ("FREEGATE_API_KEY",), "FreeGate", None),
 }
+
+# FreeGate models that see images (the rest refuse them).
+FREEGATE_VISION = {"qwen38"}
+
+# Providers that only take max_completion_tokens.
+_NEW_TOKEN_LIMIT = {"openai", "freegate"}
 ALIASES = {"google": "gemini", "claude": "anthropic", "grok": "xai"}
 
 # Fields of a message every provider accepts; SuperServe's own (references,
@@ -352,8 +359,8 @@ def route(url, payload):
     body["model"] = name
     gemini = _GEMINI_HOST in (_url_of(provider) or "")
     body["messages"] = [_clean(m, gemini) for m in payload.get("messages", [])]
-    if provider == "openai" and "max_tokens" in body:
-        # Newer OpenAI models only take the new name.
+    if provider in _NEW_TOKEN_LIMIT and "max_tokens" in body:
+        # Newer OpenAI models (and FreeGate) only take the new name.
         body["max_completion_tokens"] = body.pop("max_tokens")
     return f"{_url_of(provider)}/chat/completions", headers(provider), body
 
@@ -386,6 +393,8 @@ def _sees(provider, name=None):
     sees = PROVIDERS.get(provider, (None, None, None, False))[3]
     if sees is None and provider == "openrouter":
         return _openrouter_sees(name) if name else None
+    if sees is None and provider == "freegate":
+        return name in FREEGATE_VISION if name else None
     return bool(sees)
 
 

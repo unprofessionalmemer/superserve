@@ -512,6 +512,25 @@ In a chat, `/model openai/gpt-5` switches the current conversation.
 | DeepSeek     | `deepseek/…`   | `DEEPSEEK_API_KEY`                |
 | Mistral      | `mistral/…`    | `MISTRAL_API_KEY`                 |
 | xAI          | `xai/…`        | `XAI_API_KEY`                     |
+| FreeGate     | `freegate/…`   | `FREEGATE_API_KEY`                |
+
+#### FreeGate
+
+[FreeGate](https://firesafety.men) is an invite-only gateway that serves free
+models through one OpenAI-compatible endpoint, with daily budgets per model.
+Redeem an invite there, sign in, and copy the `fg_live_…` key (it's shown once):
+
+```bash
+superserve keys set freegate
+superserve models cloud freegate       # the models your account can use
+superserve -m freegate/oss-120b
+```
+
+`qwen38` is the only FreeGate model that sees images; for the others, the
+local `vision_model` describes references. FreeGate is run by one person,
+forwards requests to other providers (such as Groq) with the operator's own
+credentials, and can read what you send through it. Your code and messages go
+there too, so read its terms and privacy page before using it for private work.
 
 #### Custom providers
 

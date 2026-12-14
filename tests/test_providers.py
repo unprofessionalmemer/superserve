@@ -328,3 +328,15 @@ def test_calls_superserve_made_get_gemini_placeholder_and_others_stay_plain():
     _u, _h, body = providers.route("", {"model": "openai/gpt-5", "messages": history})
     assert set(body["messages"][1]["tool_calls"][0]) == {"id", "type", "function"}
     assert history[1]["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "S"}}
+
+
+def test_freegate_is_built_in():
+    assert not providers.usable("freegate")
+    providers.set_key("freegate", "fg_live_000000000000")
+    url, headers, body = providers.route("", {"model": "freegate/oss-120b", "messages": [],
+                                              "max_tokens": 300})
+    assert url == "https://api.firesafety.men/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer fg_live_000000000000"
+    assert body["model"] == "oss-120b" and body["max_completion_tokens"] == 300
+    assert "vision" in providers.capabilities("freegate/qwen38")
+    assert "vision" not in providers.capabilities("freegate/oss-120b")
