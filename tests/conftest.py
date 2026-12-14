@@ -21,3 +21,12 @@ def no_capability_lookups(request, monkeypatch):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "real_capabilities: ask the (mocked) server for real")
+
+
+@pytest.fixture(autouse=True)
+def no_cloud_keys(monkeypatch):
+    """Keys in the real environment must not leak into tests."""
+    from superserve import providers
+    for _url, names, _label, _sees in providers.PROVIDERS.values():
+        for name in names:
+            monkeypatch.delenv(name, raising=False)

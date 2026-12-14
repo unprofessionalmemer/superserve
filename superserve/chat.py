@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import tools
+from . import providers, tools
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 MAX_AGENT_TURNS = 12  # safety cap on number of consecutive tool-call loops
@@ -146,23 +146,47 @@ def requester():
     return getattr(_requester, "label", None)
 
 
-def _open(url, payload):
-    """POST JSON and return the open response, or raise RuntimeError."""
+def _error_text(body, fallback):
+    """The message in an API error body (OpenAI, Anthropic and Gemini shapes)."""
+    try:
+        data = json.loads(body)
+    except Exception:
+        return fallback
+    if isinstance(data, list) and data:
+        data = data[0]
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):
+        return err.get("message") or fallback
+    if isinstance(err, str):
+        return err
+    return fallback
+
+
+def _open(url, payload, headers=None, provider=None):
+    """POST JSON and return the open response, or raise RuntimeError.
+    `provider` (a cloud provider's name) tailors the error hints."""
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream",
+                 **(headers or {})},
         method="POST",
     )
     try:
         return urllib.request.urlopen(req, timeout=900)
     except urllib.error.HTTPError as e:
         try:
-            msg = json.loads(e.read().decode()).get("error", {}).get("message", str(e))
+            msg = _error_text(e.read().decode(), str(e))
         except Exception:
             msg = str(e)
+        if provider:
+            raise RuntimeError(f"{providers.label(provider)} error {e.code}: {msg}."
+                               + providers.error_hint(provider, e.code)) from e
         raise RuntimeError(f"API error {e.code}: {msg}") from e
     except urllib.error.URLError as e:
+        if provider:
+            raise RuntimeError(f"Could not reach {providers.label(provider)} ({e.reason}). "
+                               "Check your internet connection.") from e
         raise RuntimeError(f"Could not reach {url} ({e.reason}). Run `superserve up`.") from e
 
 
@@ -373,8 +397,10 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
              "usage": None, "timings": None}
     if cancel:
         cancel.check()
+    provider = providers.split(payload.get("model"))[0]
+    url, headers, payload = providers.route(url, payload)
     try:
-        resp_cm = _open(url, payload)
+        resp_cm = _open(url, payload, headers, provider) if provider else _open(url, payload)
     except RuntimeError:
         if cancel and cancel.is_set():
             raise KeyboardInterrupt
@@ -567,6 +593,8 @@ def model_capabilities(host, model):
     """What Ollama says the model can do ("tools", "thinking", "vision", ...).
     Cached; empty if unknown, and an unreachable server is asked again after
     a minute."""
+    if providers.is_cloud(model):
+        return providers.capabilities(model)
     key = (host, model)
     caps, when = _CAPS.get(key, (None, 0.0))
     if caps is not None or time.time() - when < 60:
@@ -595,7 +623,10 @@ def sees_images(host, model):
 
 def model_runtime(host, model):
     """What Ollama reports about a loaded model: memory, GPU share, context
-    window and when it unloads. None if it isn't loaded (or unreachable)."""
+    window and when it unloads. None if it isn't loaded (or unreachable), and
+    for cloud models."""
+    if providers.is_cloud(model):
+        return None
     try:
         with urllib.request.urlopen(f"{host}/api/ps", timeout=3) as resp:
             data = json.loads(resp.read().decode())
@@ -1751,9 +1782,23 @@ def _handle_slash(cmd, session, say=None):
             say(f"  model: [bold]{session.model}[/]")
             if models:
                 say("  [dim]installed:[/] " + ", ".join(models))
-                say("  [dim]switch with /model <name>[/]")
+            cloud = [p for p, _label, key, _src in providers.summary() if key]
+            if cloud:
+                say("  [dim]cloud (keys set):[/] " + ", ".join(f"{p}/…" for p in cloud))
+            say("  [dim]switch with /model <name>, or /model openai/gpt-5 for a cloud "
+                "model (superserve keys set openai)[/]")
             return
         name = rest[0]
+        if providers.is_cloud(name):
+            try:
+                providers.check(name)
+            except providers.KeyMissing as e:
+                say(f"  [red]{e}[/]")
+                return
+            session.model = name
+            say(f"  switched to [bold]{name}[/] (cloud) for this chat "
+                f"[dim](make it the default with: superserve models use {name})[/]")
+            return
         models = installed_models(session.host)
         if models and name not in models:
             matches = [m for m in models if m.startswith(name)]

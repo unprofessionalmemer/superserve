@@ -33,7 +33,7 @@ from textual.widgets import (Button, ContentSwitcher, Input, Markdown, OptionLis
                              TextArea)
 from textual.widgets.option_list import Option
 
-from . import accel, chat, config, tools, ui
+from . import accel, chat, config, providers, tools, ui
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -1011,6 +1011,11 @@ class SuperServeApp(App):
                 rows.append(("window", f"{r['context_length']:,} tokens"))
             if r.get("expires_at"):
                 rows.append(("unloads", _until(r["expires_at"])))
+        elif providers.is_cloud(self.session.model):
+            provider = providers.split(self.session.model)[0]
+            rows.append(("runs on", Text(f"{providers.label(provider)} (cloud)", style="cyan")))
+            if not providers.key_for(provider)[0]:
+                rows.append(("", Text(f"no key: superserve keys set {provider}", style="red")))
         else:
             rows.append(("status", Text("not loaded (loads on first message)", style="dim")))
         return self._section("Model", rows)
@@ -1502,7 +1507,8 @@ class SuperServeApp(App):
         self.running = True
         out = TuiRenderer(self)
         turn_stats = {}
-        loaded_before = chat.model_runtime(session.host, session.model) is not None
+        loaded_before = (providers.is_cloud(session.model)
+                         or chat.model_runtime(session.host, session.model) is not None)
         self.set_state("wait", "thinking" if loaded_before else "loading the model")
         try:
             reply = chat.agent_turn(session.host, session.model, session.history,

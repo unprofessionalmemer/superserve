@@ -488,6 +488,13 @@ class Helpers:
         self.host = None
 
     def __enter__(self):
+        from . import providers
+        if self.models and all(providers.is_cloud(m) for m in self.models):
+            # Cloud helpers: nothing to load, the GPU stays with the main model.
+            self.swap = False
+            self.host = self.main_host
+            self.report("swap", text=f"helpers on {', '.join(self.models)} (cloud)")
+            return self
         if self.swap:
             for m in loaded_models(self.main_host):
                 self.report("swap", text=f"unloading {m} to make room for the helpers")

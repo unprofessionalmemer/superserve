@@ -14,7 +14,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import __version__, config
+from . import __version__, config, providers
 
 DEFAULT_MODEL = config.DEFAULT_MODEL
 OLLAMA_ENDPOINT = "http://localhost:11434"
@@ -198,8 +198,19 @@ def loaded_context_length():
 
 def ensure_server(model=None):
     """Make sure Ollama is up (starting it if needed) and, if given, that the
-    model is downloaded. Exits with a helpful message otherwise."""
+    model is downloaded. Exits with a helpful message otherwise. A cloud
+    model only needs its key; Ollama is still started if it's installed, for
+    helpers and reading images."""
     ui = _ui()
+    if model and providers.is_cloud(model):
+        try:
+            providers.check(model)
+        except providers.KeyMissing as e:
+            ui.console.print(f"[red]{e}[/]")
+            raise SystemExit(1)
+        if not is_ollama_running() and cmd_instance_has_ollama():
+            start_ollama()
+        return
     if not is_ollama_running():
         if not cmd_instance_has_ollama():
             ui.console.print("[red]Ollama isn't installed.[/] Run [bold]superserve setup[/].")
@@ -293,6 +304,12 @@ def cmd_ask(args):
     model = _model(args)
     if sys.stdout.isatty():
         ensure_server(model)
+    elif providers.is_cloud(model):
+        try:
+            providers.check(model)
+        except providers.KeyMissing as e:
+            sys.stderr.write(f"{e}\n")
+            raise SystemExit(1)
     elif not is_ollama_running() and not start_ollama():
         sys.stderr.write("The model server isn't running and couldn't be started. "
                          "Run `superserve doctor`.\n")
@@ -408,7 +425,9 @@ def cmd_status(args):
                  f"running at {PROXY_ENDPOINT}" if proxy else "not running (only pi needs it)")
     model = config.get("model")
     models = list_models() if running else []
-    if running:
+    if providers.is_cloud(model):
+        _cloud_model_row(ui, t, model)
+    elif running:
         ui.check_row(t, model in models, "default model", model,
                      f"superserve models pull {model}")
         ui.check_row(t, None, "downloaded", ", ".join(models) or "(none)")
@@ -416,6 +435,7 @@ def cmd_status(args):
         ui.check_row(t, None, "default model", model)
     _context_row(ui, t, running)
     _accel_row(ui, t, models)
+    _keys_row(ui, t)
     pi_cfg = AGENT_DIR / "models.json"
     pi_ok = pi_cfg.exists() and "ollama" in pi_cfg.read_text()
     ui.check_row(t, pi_ok if pi_ok else None, "pi integration",
@@ -432,11 +452,25 @@ def _accel_row(ui, table, models):
     detail = f"{name} by default · helpers on {helper}"
     if server["running"]:
         detail += f" · helper server running ({server.get('parallel', '?')} at a time)"
-    if models and helper not in models:
+    if models and helper not in models and not providers.is_cloud(helper):
         ui.check_row(table, False, "accelerated gen", detail + " (not downloaded)",
                      f"superserve models pull {helper}")
     else:
         ui.check_row(table, None, "accelerated gen", detail)
+
+
+def _cloud_model_row(ui, table, model):
+    provider = providers.split(model)[0]
+    has_key = bool(providers.key_for(provider)[0])
+    ui.check_row(table, has_key, "default model",
+                 f"{model} ({providers.label(provider)}, cloud)"
+                 + ("" if has_key else ": no API key"), f"superserve keys set {provider}")
+
+
+def _keys_row(ui, table):
+    have = [p for p, _l, key, _s in providers.summary() if key]
+    ui.check_row(table, None, "cloud keys", ", ".join(have) if have
+                 else "none (optional: superserve keys set openai)")
 
 
 def _context_row(ui, table, running):
@@ -466,7 +500,9 @@ def cmd_doctor(args):
                  f"running at {OLLAMA_ENDPOINT}" if running else "not running",
                  "superserve up")
     model = config.get("model")
-    if running:
+    if providers.is_cloud(model):
+        _cloud_model_row(ui, t, model)
+    elif running:
         details = {m["name"]: m for m in model_details()}
         ui.check_row(t, model in details, "default model", model,
                      f"superserve models pull {model}")
@@ -476,6 +512,7 @@ def cmd_doctor(args):
     else:
         ui.check_row(t, None, "default model", f"{model} (start the server to check it)")
     _context_row(ui, t, running)
+    _keys_row(ui, t)
     ui.check_row(t, is_proxy_running() or None, "pi proxy",
                  "running" if is_proxy_running() else "not running (only pi needs it)")
     pi_path = _which("pi")
@@ -541,7 +578,11 @@ def cmd_models_use(args):
     """Make a model the default for chat and ask."""
     ui = _ui()
     name = args.name
-    if is_ollama_running():
+    if providers.is_cloud(name):
+        provider = providers.split(name)[0]
+        if not providers.key_for(provider)[0]:
+            ui.console.print(f"[yellow]{providers.missing_key_message(name)}[/]")
+    elif is_ollama_running():
         models = list_models()
         if models and name not in models:
             matches = [m for m in models if m.startswith(name)]
@@ -790,6 +831,93 @@ def _ensure_user_instructions():
 # Argument parsing
 # ---------------------------------------------------------------------------
 
+def cmd_models_cloud(args):
+    """List the models a cloud provider offers."""
+    ui = _ui()
+    provider = args.provider
+    if not provider:
+        have = [p for p, _l, key, _s in providers.summary() if key]
+        if not have:
+            ui.console.print("No cloud API keys yet. Add one with [bold]superserve keys set "
+                             "<provider>[/] (" + ", ".join(providers.PROVIDERS) + ")")
+            return
+        provider = have[0] if len(have) == 1 else None
+        if provider is None:
+            ui.console.print("Which provider? " + ", ".join(have)
+                             + "  [dim](superserve models cloud <provider>)[/]")
+            return
+    try:
+        with ui.console.status(f"Asking {providers.label(providers.canonical(provider))}…",
+                               spinner="dots"):
+            ids = providers.list_models(provider)
+    except (ValueError, RuntimeError) as e:
+        ui.console.print(f"[red]{e}[/]")
+        raise SystemExit(1)
+    name = providers.canonical(provider)
+    for mid in ids:
+        ui.console.print(f"  {name}/{mid}")
+    ui.console.print(f"[dim]{len(ids)} models · use one with: superserve -m {name}/<model>, "
+                     f"or make it the default: superserve models use {name}/<model>[/]")
+
+
+def cmd_keys(args):
+    """Show which cloud providers have API keys (never the keys themselves)."""
+    ui = _ui()
+    from rich.table import Table
+    table = Table(box=None, padding=(0, 2), header_style="dim")
+    table.add_column("provider", style="bold")
+    table.add_column("")
+    table.add_column("key")
+    table.add_column("from", style="dim")
+    for p, label, key, source in providers.summary():
+        table.add_row(p, label, f"[green]{key}[/]" if key else "[dim]none[/]", source or "")
+    ui.console.print(table)
+    ui.console.print(f"[dim]stored in {providers.keys_path()} (only you can read it) · "
+                     "add one with: superserve keys set <provider> · "
+                     "use a model as: superserve -m openai/gpt-5[/]")
+
+
+def cmd_keys_set(args):
+    """Store an API key. Asked for without echo unless given, so it doesn't
+    land in the shell history."""
+    ui = _ui()
+    key = args.key
+    if not key and not args.url:
+        import getpass
+        try:
+            key = getpass.getpass(f"{args.provider} API key (hidden): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(1)
+        if not key:
+            ui.console.print("[yellow]no key given; nothing changed[/]")
+            raise SystemExit(1)
+    try:
+        name = providers.set_key(args.provider, key, args.url)
+    except ValueError as e:
+        ui.console.print(f"[red]{e}[/]")
+        raise SystemExit(1)
+    _key, source = providers.key_for(name)
+    ui.console.print(f"[green]✓[/] {providers.label(name)} key saved"
+                     + (f" ({providers.mask(key)})" if key else "")
+                     + f". Use it with: [bold]superserve -m {name}/<model>[/]  "
+                     f"[dim](see its models: superserve models cloud {name})[/]")
+    if source and source != "keys.json":
+        ui.console.print(f"[yellow]{source} is set in your environment and is used "
+                         "instead of the saved key.[/]")
+
+
+def cmd_keys_remove(args):
+    ui = _ui()
+    if providers.remove_key(args.provider):
+        ui.console.print(f"[green]✓[/] removed the saved {args.provider} key")
+    else:
+        ui.console.print(f"[dim]no saved key for {args.provider}[/]")
+    _key, source = providers.key_for(args.provider)
+    if source:
+        ui.console.print(f"[yellow]{source} is still set in your environment.[/]")
+
+
 def _chat_options(p):
     p.add_argument("-m", "--model", default=None,
                    help="model to use (default: the configured one, see `superserve models`)")
@@ -840,6 +968,24 @@ def build_parser():
     mp = msub.add_parser("use", help="make a model the default for chat and ask")
     mp.add_argument("name")
     mp.set_defaults(func=cmd_models_use)
+    mp = msub.add_parser("cloud", help="list a cloud provider's models (needs its key)")
+    mp.add_argument("provider", nargs="?")
+    mp.set_defaults(func=cmd_models_cloud)
+
+    p = add("keys", cmd_keys, "API keys for cloud models (OpenAI, Anthropic, Gemini, …).")
+    ksub = p.add_subparsers(dest="keys_command", metavar="<action>")
+    ksub.add_parser("list", help="show which providers have keys (the default)"
+                    ).set_defaults(func=cmd_keys)
+    kp = ksub.add_parser("set", help="save a key: " + ", ".join(providers.PROVIDERS)
+                         + ", or any OpenAI-compatible service with --url")
+    kp.add_argument("provider")
+    kp.add_argument("key", nargs="?", help="the key (asked for, hidden, if left out)")
+    kp.add_argument("--url", help="address of another OpenAI-compatible service, "
+                                  "e.g. https://api.together.xyz/v1")
+    kp.set_defaults(func=cmd_keys_set)
+    kp = ksub.add_parser("remove", help="forget a saved key")
+    kp.add_argument("provider")
+    kp.set_defaults(func=cmd_keys_remove)
 
     p = add("sessions", cmd_sessions, "List saved chats.")
     p.add_argument("-a", "--all", action="store_true", help="include chats from every folder")

@@ -87,7 +87,13 @@ Server
 Models
   superserve models          list downloaded models (size, tool support)
   superserve models pull X   download a model
-  superserve models use X    make a model the default
+  superserve models use X    make a model the default (also openai/gpt-5, …)
+  superserve models cloud P  list a cloud provider's models
+
+Cloud keys
+  superserve keys            which cloud providers have API keys
+  superserve keys set P      save a key (asked for hidden); --url for others
+  superserve keys remove P   forget a saved key
 
 Sessions & settings
   superserve sessions        list saved chats (--all for every folder)
@@ -480,6 +486,52 @@ superserve models pull qwen2.5-coder:14b
 superserve models use qwen2.5-coder:14b      # default for chat and ask
 superserve pi install -m qwen2.5-coder:14b   # and for pi
 ```
+
+### Cloud models
+
+SuperServe runs locally and for free by default, but it can also use a cloud
+model with your own API key. Name the model as `provider/model`:
+
+```bash
+superserve keys set openai                 # paste the key (hidden)
+superserve models cloud openai             # the models your key can use
+superserve -m openai/gpt-5                 # one chat
+superserve models use anthropic/claude-sonnet-5-5   # the default
+```
+
+In a chat, `/model openai/gpt-5` switches the current conversation.
+
+| Provider     | Name in models | Key from (or `keys set`)          |
+|--------------|----------------|-----------------------------------|
+| OpenAI       | `openai/…`     | `OPENAI_API_KEY`                  |
+| Anthropic    | `anthropic/…`  | `ANTHROPIC_API_KEY`               |
+| Google       | `gemini/…`     | `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
+| OpenRouter   | `openrouter/…` | `OPENROUTER_API_KEY`              |
+| Groq         | `groq/…`       | `GROQ_API_KEY`                    |
+| DeepSeek     | `deepseek/…`   | `DEEPSEEK_API_KEY`                |
+| Mistral      | `mistral/…`    | `MISTRAL_API_KEY`                 |
+| xAI          | `xai/…`        | `XAI_API_KEY`                     |
+
+Any other OpenAI-compatible service works too:
+`superserve keys set together --url https://api.together.xyz/v1`, then
+`superserve -m together/<model>`.
+
+- **Keys:** they're saved in `~/.config/superserve/keys.json`, which only you
+  can read, and are only ever sent to their own provider. `superserve keys`
+  shows the first and last few characters, never the whole key. A key in the
+  environment is used instead of a saved one.
+- **Cost:** cloud models are billed by the provider, per token.
+- **What stays local:** your chats and files stay on your machine, apart from
+  what the conversation sends to the provider (your messages, the files the
+  agent reads, and command output).
+- **Images:** OpenAI, Anthropic, Gemini and xAI models see references
+  themselves; for the others the local `vision_model` describes them. A cloud
+  model works for that too, e.g. `superserve config set vision_model
+  openai/gpt-5-mini`.
+- **Helpers:** accelerated generation's helpers keep running locally unless
+  `helper_model` is set to a cloud model.
+- **Ollama:** it isn't needed for the cloud model itself, only for local helpers
+  and image reading.
 
 ## Context window
 

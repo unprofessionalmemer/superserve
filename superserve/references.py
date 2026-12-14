@@ -305,6 +305,9 @@ def describe(host, ref, question=None, cancel=None):
     model = vision_model()
     prompt = DESCRIBE_PROMPT + (f"\n\nThe user's message that came with it: {question}"
                                 if question else "")
+    from . import providers
+    if providers.is_cloud(model):
+        return _describe_cloud(model, ref, prompt, cancel)
     with open(ref["path"], "rb") as f:
         image = base64.b64encode(f.read()).decode()
     payload = {"model": model, "stream": False, "think": False,  # reasoning: 2x slower here
@@ -332,6 +335,36 @@ def describe(host, ref, question=None, cancel=None):
             raise RefError(f"couldn't reach Ollama to read the image: {e}")
     text = ((answer or {}).get("message") or {}).get("content") or ""
     text = text.strip()
+    if not text:
+        raise RefError(f"{model} gave no description of the image")
+    return text
+
+
+def _describe_cloud(model, ref, prompt, cancel=None):
+    """describe() with a cloud vision model (vision_model set to e.g.
+    openai/gpt-5-mini)."""
+    from . import providers
+    payload = {"model": model, "stream": False, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": data_url(ref)}}]}]}
+    try:
+        url, headers, body = providers.route("", payload)
+    except providers.KeyMissing as e:
+        raise RefError(f"reading images: {e}")
+    req = urllib.request.Request(url, json.dumps(body).encode(),
+                                 {"Content-Type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            if cancel is not None:
+                cancel.attach(resp)
+            answer = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        raise RefError(f"{model} couldn't read the image (error {e.code}): "
+                       f"{e.read().decode(errors='replace')[:200]}")
+    except OSError as e:
+        raise RefError(f"couldn't reach {model} to read the image: {e}")
+    choices = (answer or {}).get("choices") or [{}]
+    text = ((choices[0].get("message") or {}).get("content") or "").strip()
     if not text:
         raise RefError(f"{model} gave no description of the image")
     return text
