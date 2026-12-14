@@ -340,3 +340,12 @@ def test_freegate_is_built_in():
     assert body["model"] == "oss-120b" and body["max_completion_tokens"] == 300
     assert "vision" in providers.capabilities("freegate/qwen38")
     assert "vision" not in providers.capabilities("freegate/oss-120b")
+
+
+def test_requests_say_they_come_from_superserve():
+    # Cloudflare (in front of FreeGate) refuses Python's default User-Agent.
+    providers.set_key("freegate", "fg_live_000000000000")
+    _u, headers, _b = providers.route("", {"model": "freegate/oss-20b", "messages": []})
+    assert headers["User-Agent"].startswith("SuperServe/")
+    providers.add_provider("lmstudio", "http://localhost:1234/v1", no_key=True)
+    assert providers.headers("lmstudio")["User-Agent"].startswith("SuperServe/")

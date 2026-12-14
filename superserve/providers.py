@@ -24,7 +24,7 @@ import os
 import urllib.error
 import urllib.request
 
-from . import config
+from . import __version__, config
 
 # name: (address, environment variables for the key, label, sees images)
 PROVIDERS = {
@@ -312,7 +312,11 @@ def check(model):
 
 def headers(provider):
     key, _ = key_for(provider)
-    out = {"Authorization": f"Bearer {key}"} if key else {}
+    # Say who's asking: Cloudflare-fronted APIs (FreeGate, ...) refuse
+    # Python's default User-Agent with error 1010.
+    out = {"User-Agent": f"SuperServe/{__version__}"}
+    if key:
+        out["Authorization"] = f"Bearer {key}"
     if provider == "anthropic" and key:
         out["x-api-key"] = key
         out["anthropic-version"] = "2023-06-01"
