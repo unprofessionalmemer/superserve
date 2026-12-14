@@ -315,8 +315,24 @@ def headers(provider):
     return out
 
 
-def _clean(message):
+# Gemini wants each reply's thought signature back on its first tool call.
+# Calls SuperServe made itself (questions found in text, code it carried out)
+# have none, so they get the value Google documents for that case.
+_GEMINI_HOST = "generativelanguage.googleapis.com"
+_NO_SIGNATURE = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+
+
+def _clean(message, gemini=False):
     out = {k: message[k] for k in _MESSAGE_FIELDS if k in message}
+    if out.get("tool_calls"):
+        if gemini:
+            calls = [dict(tc) for tc in out["tool_calls"]]
+            if not any(tc.get("extra_content") for tc in calls):
+                calls[0]["extra_content"] = _NO_SIGNATURE
+        else:  # only the standard fields: strict providers refuse others
+            calls = [{k: tc[k] for k in ("id", "type", "function") if k in tc}
+                     for tc in out["tool_calls"]]
+        out["tool_calls"] = calls
     content = out.get("content")
     if (out.get("role") == "assistant" and not out.get("tool_calls")
             and (content is None or (isinstance(content, str) and not content.strip()))):
@@ -334,7 +350,8 @@ def route(url, payload):
         raise KeyMissing(missing_key_message(payload["model"]))
     body = {k: v for k, v in payload.items() if k in _PAYLOAD_FIELDS}
     body["model"] = name
-    body["messages"] = [_clean(m) for m in payload.get("messages", [])]
+    gemini = _GEMINI_HOST in (_url_of(provider) or "")
+    body["messages"] = [_clean(m, gemini) for m in payload.get("messages", [])]
     if provider == "openai" and "max_tokens" in body:
         # Newer OpenAI models only take the new name.
         body["max_completion_tokens"] = body.pop("max_tokens")

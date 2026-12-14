@@ -523,6 +523,11 @@ def _consume_delta(delta, content, calls, streamer, on_hold):
         slot = calls.setdefault(tc.get("index", len(calls)),
                                 {"id": None, "name": "", "arguments": ""})
         slot["id"] = tc.get("id") or slot["id"]
+        # Anything else on the call (Gemini's thought signature, ...) must go
+        # back to the provider exactly as it came.
+        for key, value in tc.items():
+            if key not in ("index", "id", "type", "function"):
+                slot.setdefault("extra", {})[key] = value
         fn = tc.get("function") or {}
         slot["name"] += fn.get("name") or ""
         args = fn.get("arguments")
@@ -536,7 +541,7 @@ def _finish_response(content, calls, streamer, stats):
     message = {"role": "assistant", "content": "".join(content) or None}
     if calls:
         message["tool_calls"] = [
-            {"id": c["id"] or _new_call_id(), "type": "function",
+            {**c.get("extra", {}), "id": c["id"] or _new_call_id(), "type": "function",
              "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
             for _, c in sorted(calls.items())
         ]
@@ -1481,9 +1486,18 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                     continue
             return content
 
-        # Execute all tool calls found in this response, in order.
+        # Execute all tool calls found in this response, in order. The reply's
+        # calls go into the history together, before their results, with
+        # whatever the provider attached to them (some insist on both).
         stalled = 0  # it's doing things
         read_now = set()  # files read in this same response
+        sent = {tc.get("id"): tc for tc in
+                response["choices"][0]["message"].get("tool_calls") or []}
+        history.append({"role": "assistant", "content": None, "tool_calls": [
+            {**{k: v for k, v in sent.get(call_id, {}).items() if k != "function"},
+             "id": call_id, "type": "function",
+             "function": {"name": name, "arguments": json.dumps(args)}}
+            for name, args, call_id in calls]})
         for name, args, call_id in calls:
             if name not in known:
                 name, args = tools.canonical(name, args)  # "run" -> bash, etc.
@@ -1492,16 +1506,6 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
                 out.tool_call(name, args)
             else:
                 say(f"  ⚙ {name} {json.dumps(args)}")
-            history.append(
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {"id": call_id, "type": "function",
-                         "function": {"name": name, "arguments": json.dumps(args)}}
-                    ],
-                }
-            )
             if cancel:
                 cancel.check()
             if name not in known:

@@ -277,3 +277,54 @@ def test_providers_add_asks_for_the_key_and_enter_means_none(monkeypatch):
     with mock.patch("getpass.getpass", return_value="vk-000000000000000"):
         cli.main(["providers", "add", "vllm2", "http://gpu-box:8001/v1"])
     assert providers.key_for("vllm2")[0] == "vk-000000000000000"
+
+
+# -- Gemini thought signatures ----------------------------------------------------
+def _calls_sse(*calls):
+    events = [{"choices": [{"delta": {"tool_calls": [dict(c, index=i)]}}]}
+              for i, c in enumerate(calls)]
+    body = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
+    return io.BytesIO(body.encode())
+
+
+def test_gemini_signatures_go_back_with_the_calls_grouped(tmp_path):
+    providers.set_key("gemini", "gm-0000000000000")
+    sig = {"google": {"thought_signature": "SIG-A"}}
+    replies = [_calls_sse(
+        {"id": "c1", "type": "function", "extra_content": sig,
+         "function": {"name": "ls", "arguments": json.dumps({"path": str(tmp_path)})}},
+        {"id": "c2", "type": "function",
+         "function": {"name": "ls", "arguments": json.dumps({"path": str(tmp_path)})}}),
+        _sse("done")]
+    sent = []
+
+    def fake_open(url, payload, headers=None, provider=None):
+        sent.append(json.loads(json.dumps(payload)))
+        return replies.pop(0)
+
+    history = [{"role": "user", "content": "list"}]
+    with mock.patch.object(chat, "_open", fake_open):
+        assert chat.agent_turn("h", "gemini/gemini-3-pro", history) == "done"
+    msgs = sent[1]["messages"]
+    roles = [m["role"] for m in msgs]
+    assert roles == ["user", "assistant", "tool", "tool"]  # calls first, then results
+    calls = msgs[1]["tool_calls"]
+    assert [c["id"] for c in calls] == ["c1", "c2"]
+    assert calls[0]["extra_content"] == sig and "extra_content" not in calls[1]
+
+
+def test_calls_superserve_made_get_gemini_placeholder_and_others_stay_plain():
+    providers.set_key("gemini", "gm-0000000000000")
+    providers.set_key("openai", "sk-test-1234567890abcd")
+    history = [{"role": "user", "content": "q"},
+               {"role": "assistant", "content": None, "tool_calls": [
+                   {"id": "text_questions", "type": "function",
+                    "function": {"name": "ask_user", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "text_questions", "content": "a"}]
+    _u, _h, body = providers.route("", {"model": "gemini/gemini-3-pro", "messages": history})
+    assert body["messages"][1]["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "skip_thought_signature_validator"}}
+    history[1]["tool_calls"][0]["extra_content"] = {"google": {"thought_signature": "S"}}
+    _u, _h, body = providers.route("", {"model": "openai/gpt-5", "messages": history})
+    assert set(body["messages"][1]["tool_calls"][0]) == {"id", "type", "function"}
+    assert history[1]["tool_calls"][0]["extra_content"] == {"google": {"thought_signature": "S"}}
