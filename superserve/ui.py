@@ -682,6 +682,7 @@ SLASH_COMMANDS = {
     "/help": "show commands and keys",
     "/model": "show or switch the model: /model [name]",
     "/auto": "toggle asking before commands and file changes",
+    "/limits": "tool limits for this chat: /limits off lifts them, /limits on restores",
     "/accel": "accelerated generation: /accel [regular|accelerated|turbo|workflows]",
     "/ref": "add an image from the clipboard to your next message: /ref [file|clear|list]",
     "/clear": "start a fresh conversation",

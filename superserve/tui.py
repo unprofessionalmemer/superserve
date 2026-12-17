@@ -1191,6 +1191,8 @@ class SuperServeApp(App):
             right.append("  ")
         if self.confirm.state["allow_all"]:
             right.append("auto-approve ", style="yellow")
+        if self.session.unlimited:
+            right.append("no limits ", style="yellow")
         hint = "Esc stop" if self.running else "^B panel  ^Q quit"
         right.append(hint, style="dim")
         self._w("status-right").update(right)
@@ -1815,7 +1817,7 @@ class SuperServeApp(App):
             reply = chat.agent_turn(session.host, session.model, session.history,
                                     self.confirm, out, cancel=self.cancel, stats=turn_stats,
                                     ask=session.ask, delegate=session.delegate,
-                                    nudge_edits=True)
+                                    nudge_edits=True, **session.turn_limits())
             if reply is None:
                 out.line("Hit the limit of tool steps for one message; say \"continue\" "
                          "to keep going.")

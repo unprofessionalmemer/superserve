@@ -7,6 +7,7 @@ results back, and streams the final answer.
 """
 
 import html
+import itertools
 import json
 import os
 import re
@@ -1335,9 +1336,21 @@ def _project_file(reply, history, need_code):
     return None
 
 
-def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None,
-               ask=None, allowed_tools=None, delegate=None, guard=None, max_tokens=None,
-               seen_paths=(), nudge_edits=False):
+def agent_turn(*args, max_steps=MAX_AGENT_TURNS, tool_limits=None, **kwargs):
+    """Run one full agent cycle (see _agent_turn). `max_steps` caps the tool
+    steps (None: no cap); `tool_limits` ({"timeout", "output"}) replaces the
+    command limits for this turn's tools."""
+    token = tools.LIMITS.set(tool_limits) if tool_limits is not None else None
+    try:
+        return _agent_turn(*args, max_steps=max_steps, **kwargs)
+    finally:
+        if token is not None:
+            tools.LIMITS.reset(token)
+
+
+def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None,
+                ask=None, allowed_tools=None, delegate=None, guard=None, max_tokens=None,
+                seen_paths=(), nudge_edits=False, max_steps=MAX_AGENT_TURNS):
     """Run one full agent cycle: model -> (tool loop) -> final text.
 
     Streams the model's text to `out` (a _Renderer) as it is generated, and
@@ -1394,7 +1407,7 @@ def agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=
         from . import references
         sees = sees_images(host, model)
         references.prepare(history, host, sees, out, cancel)
-    for _ in range(MAX_AGENT_TURNS):
+    for _ in (itertools.count() if max_steps is None else range(max_steps)):
         if out:
             out.wait("thinking")
         response = _stream_chat(f"{host}/v1/chat/completions",
@@ -1635,6 +1648,7 @@ class ChatSession:
         self.confirm = confirm or make_confirm(auto_approve)
         self.history = []
         self.references = []  # images waiting to go with the next message
+        self.unlimited = False  # /limits off: no step cap or command timeout
         self.id = None
         self.reset()
 
@@ -1642,6 +1656,7 @@ class ChatSession:
         from . import config
         self.history[:] = [{"role": "system", "content": self.system}] if self.system else []
         self.id = config.new_session_id()
+        self.unlimited = False  # a fresh conversation gets the normal limits
         self.sync_system()
 
     @property
@@ -1687,6 +1702,7 @@ class ChatSession:
         self.reset()
         self.history.extend(record.get("messages", []))
         self.id = record["id"]
+        self.unlimited = bool(record.get("unlimited"))
         if record.get("accel") in accel.PROFILES:
             self.profile = record["accel"]
         self.sync_system()
@@ -1704,6 +1720,25 @@ class ChatSession:
         self.references.append(ref)
         return ref
 
+    # With the limits off, command output is still trimmed to what fits in
+    # about half the context window (at ~3 characters a token), so one huge
+    # output can't push the conversation out of the model's memory.
+    UNLIMITED_OUTPUT = 200_000  # chars, when the window isn't known (cloud)
+
+    def output_limit(self):
+        runtime = model_runtime(self.host, self.model)
+        window = (runtime or {}).get("context_length")
+        if window:
+            return max(tools.MAX_COMMAND_OUTPUT, window * 3 // 2)
+        return self.UNLIMITED_OUTPUT
+
+    def turn_limits(self):
+        """agent_turn's limit arguments for this chat."""
+        if not self.unlimited:
+            return {}
+        return {"max_steps": None,
+                "tool_limits": {"timeout": None, "output": self.output_limit()}}
+
     def user_message(self, text):
         """The user's message, with the references waiting for it."""
         message = {"role": "user", "content": text}
@@ -1715,7 +1750,8 @@ class ChatSession:
         from . import config
         try:
             config.save_session(self.id, self.model, self.cwd, self.history,
-                                extra={"accel": self.profile})
+                                extra={"accel": self.profile,
+                                       **({"unlimited": True} if self.unlimited else {})})
         except OSError:
             pass  # saving is best-effort; never break the chat over it
 
@@ -1830,6 +1866,9 @@ def _handle_slash(cmd, session, say=None):
     if c == "/accel":
         _accel_command(session, rest, say)
         return
+    if c in ("/limits", "/nolimits"):
+        _limits_command(session, ["off"] if c == "/nolimits" else rest, say)
+        return
     if c in ("/ref", "/reference", "/references"):
         from rich.markup import escape
         from . import references
@@ -1885,6 +1924,36 @@ def _handle_slash(cmd, session, say=None):
         say(f"  resumed [bold]{record.get('title', '')}[/] [dim]({turns} messages)[/]")
         return
     say(f"  unknown command {cmd!r} [dim](try /help)[/]")
+
+
+def _limits_command(session, rest, say):
+    """/limits [on|off]: the tool limits for this chat."""
+    choice = rest[0].lower() if rest else ""
+    if choice in ("off", "none", "disable", "unlimited"):
+        session.unlimited = True
+        session.save()
+        say("  [yellow]tool limits off for this chat:[/] no cap on tool steps per message, "
+            "no time limit on commands, and command output kept up to "
+            f"{session.output_limit():,} characters (about half the context window). "
+            "Esc or Ctrl+C still stops it. [dim]/limits on puts them back.[/]")
+        return
+    if choice in ("on", "default", "enable"):
+        session.unlimited = False
+        session.save()
+        say(f"  tool limits back on: {MAX_AGENT_TURNS} tool steps per message, "
+            f"{tools.TIMEOUT_SECONDS}s per command, {tools.MAX_COMMAND_OUTPUT:,} characters "
+            "of output kept")
+        return
+    if choice:
+        say("  [red]use /limits on or /limits off[/]")
+        return
+    if session.unlimited:
+        say("  [yellow]tool limits are off for this chat[/] (no step cap, no command "
+            "timeout). [dim]/limits on puts them back.[/]")
+    else:
+        say(f"  tool limits: {MAX_AGENT_TURNS} tool steps per message, "
+            f"{tools.TIMEOUT_SECONDS}s per command, {tools.MAX_COMMAND_OUTPUT:,} characters "
+            "of output kept. [dim]/limits off lifts them for this chat.[/]")
 
 
 def _accel_command(session, rest, say):
@@ -2123,9 +2192,11 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
         if accel.is_active(session.profile):
             speed = (f" · <style fg='{accel.profile(session.profile)['color']}'>"
                      f"⚡ {session.profile}</style>")
+        limits = (" · <style fg='ansiyellow'>no tool limits</style>"
+                  if session.unlimited else "")
         return HTML(f" <b>{escape(session.model)}</b>{speed} · "
                     f"{escape(ui.short_path(session.cwd))}"
-                    f" · {approve} · Alt+Enter new line · /help ")
+                    f" · {approve}{limits} · Alt+Enter new line · /help ")
 
     prompt = ui.make_prompt(config.history_path(), toolbar)
     ui.welcome(session.model, session.cwd, auto_approve, resumed=resume)
@@ -2162,7 +2233,8 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
             with ui.safe_interrupts():
                 reply = agent_turn(session.host, session.model, session.history,
                                    session.confirm, out, stats=turn_stats, ask=session.ask,
-                                   delegate=session.delegate, nudge_edits=True)
+                                   delegate=session.delegate, nudge_edits=True,
+                                   **session.turn_limits())
                 out.end()
             runtime = model_runtime(session.host, session.model)
             line = ui.stats_line(turn_stats, runtime)

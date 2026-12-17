@@ -229,7 +229,8 @@ few lines without rewriting (and possibly mangling) the whole file.
   **↑ / ↓** go through earlier messages (kept between chats, and shared with
   the full-screen chat) · **Ctrl+C** stops the current reply · **Ctrl+D** quits.
 - **Commands:** `/help`, `/model [name]` (show or switch the model for this
-  chat), `/auto` (toggle approvals), `/clear` (fresh conversation),
+  chat), `/auto` (toggle approvals), `/limits off` (lift the tool limits for
+  this chat), `/clear` (fresh conversation),
   `/sessions`, `/resume <id>`, `/exit`. Press Tab after `/` to complete.
 - **Every chat is saved** as you go, under `~/.local/share/superserve/sessions`.
   `superserve chat -c` picks up the last one in the current folder;
@@ -284,6 +285,23 @@ highlighted command, the file's contents, or a diff, and waits:
 Pressing Enter means no. `a` allows everything for the rest of the chat, and
 `/auto` turns asking off and on. `-y/--yes` (or `superserve config set
 auto_approve true`) skips the questions entirely. `read` and `ls` never ask.
+
+#### Tool limits
+
+So that a confused model can't loop forever, one message gets at most 12 tool
+steps, a command may run for 120 seconds, and 32,000 characters of a command's
+output are passed back to the model. For long jobs (big builds, test suites,
+migrations), `/limits off` (or `/nolimits`) lifts them for the current chat:
+
+- no cap on tool steps per message
+- no time limit on commands
+- command output kept up to about half the context window, so one huge output
+  can't push the conversation out of the model's memory
+
+Esc (full screen) or Ctrl+C (inline) still stops it at any time. `/limits`
+shows the current state, and `/limits on` brings the limits back. The setting
+belongs to that chat: it's kept when you resume it, and a new chat or `/clear`
+starts with the limits on. While they're off, the status bar says "no limits".
 
 ### Internet access
 

@@ -380,3 +380,71 @@ def test_reasons_natively_reads_capabilities(monkeypatch):
     assert real("http://x", "ornith:9b") is True
     assert real("http://x", "qwen2.5-coder:14b") is False
     assert real("http://x", "ornith:9b") is True and calls == ["ornith:9b", "qwen2.5-coder:14b"]
+
+
+# ---- /limits: tool limits for one chat ----
+
+def _tool_stream(n):
+    call = {"index": 0, "id": f"c{n}", "type": "function",
+            "function": {"name": "bash", "arguments": json.dumps({"command": f"echo {n}"})}}
+    body = (f"data: {json.dumps({'choices': [{'delta': {'tool_calls': [call]}}]})}\n\n"
+            "data: [DONE]\n\n")
+    return io.BytesIO(body.encode())
+
+
+def _steps(n_tool_calls, **limits):
+    replies = [_tool_stream(i) for i in range(n_tool_calls)] + [_paste_stream("done")]
+    history = [{"role": "user", "content": "keep going"}]
+    with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)), \
+            mock.patch.object(chat.tools, "run_tool", lambda name, args: (True, "ok")):
+        return chat.agent_turn("http://h", "m", history, **limits)
+
+
+def test_a_message_stops_after_the_step_cap_unless_limits_are_off():
+    assert _steps(chat.MAX_AGENT_TURNS + 3) is None                       # capped
+    assert _steps(chat.MAX_AGENT_TURNS + 3, max_steps=None) == "done"     # carried on
+
+
+def test_limits_command_turns_them_off_for_this_chat_only(isolated_dirs, monkeypatch):
+    monkeypatch.setattr(chat, "model_runtime", lambda h, m: {"context_length": 48_000})
+    s = _session()
+    assert s.turn_limits() == {}
+    out = _run("/limits off", s)
+    assert s.unlimited and "tool limits off" in out and "72,000" in out
+    assert s.turn_limits() == {"max_steps": None,
+                               "tool_limits": {"timeout": None, "output": 72_000}}
+    assert "are off" in _run("/limits", s)
+    _run("/limits on", s)
+    assert not s.unlimited and s.turn_limits() == {}
+    _run("/nolimits", s)
+    assert s.unlimited
+    _run("/clear", s)                       # a fresh conversation: normal limits
+    assert not s.unlimited
+
+
+def test_lifted_limits_are_kept_when_the_chat_is_resumed(isolated_dirs):
+    s = _session()
+    s.unlimited = True
+    s.history.append({"role": "user", "content": "hi"})
+    s.save()
+    again = _session()
+    again.load(config.load_session(s.id))
+    assert again.unlimited
+
+
+def test_commands_follow_the_turns_limits(monkeypatch):
+    from superserve import tools
+    seen = {}
+
+    def fake_run(command, **kw):
+        seen["timeout"] = kw["timeout"]
+        return mock.Mock(stdout="x" * 50_000, stderr="", returncode=0)
+    monkeypatch.setattr(tools.subprocess, "run", fake_run)
+    normal = tools._bash({"command": "big"})
+    assert seen["timeout"] == tools.TIMEOUT_SECONDS and "truncated" in normal
+    token = tools.LIMITS.set({"timeout": None, "output": 72_000})
+    try:
+        lifted = tools._bash({"command": "big"})
+    finally:
+        tools.LIMITS.reset(token)
+    assert seen["timeout"] is None and lifted == "x" * 50_000

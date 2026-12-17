@@ -5,6 +5,7 @@ files, and list a directory. They are simple and safe-ish for a local tool;
 use judgement about what you run.
 """
 
+import contextvars
 import os
 import re
 import subprocess
@@ -13,6 +14,15 @@ from pathlib import Path
 # Fail-safe limits, consistent with a defensive local agent.
 MAX_COMMAND_OUTPUT = 32_000          # chars of stdout captured per command
 TIMEOUT_SECONDS = 120                # per command
+
+# A chat with its limits lifted (/limits off) sets these for its own turns:
+# {"timeout": seconds or None, "output": chars}. Helpers keep the defaults.
+LIMITS = contextvars.ContextVar("tool_limits", default=None)
+
+
+def command_limits():
+    limits = LIMITS.get() or {}
+    return (limits.get("timeout", TIMEOUT_SECONDS), limits.get("output", MAX_COMMAND_OUTPUT))
 
 
 # ---------------------------------------------------------------------------
@@ -460,20 +470,21 @@ def _bash(args):
     command = args.get("command", "")
     if not command.strip():
         return "Error: empty command."
+    timeout, max_output = command_limits()
     try:
         proc = subprocess.run(
             command, shell=True, capture_output=True, text=True,
-            timeout=TIMEOUT_SECONDS, cwd=os.getcwd(), stdin=subprocess.DEVNULL,
+            timeout=timeout, cwd=os.getcwd(), stdin=subprocess.DEVNULL,
             # No one can answer prompts: CI=1 makes npm, ng, create-* etc. use defaults.
             env={**os.environ, "PYTHONUNBUFFERED": "1", "CI": "1"},
         )
     except FileNotFoundError as e:
         return f"Error: {e}"
     except subprocess.TimeoutExpired:
-        return f"Error: command timed out after {TIMEOUT_SECONDS}s."
+        return f"Error: command timed out after {timeout}s."
     out = (proc.stdout or "") + (proc.stderr or "")
-    if len(out) > MAX_COMMAND_OUTPUT:
-        out = out[:MAX_COMMAND_OUTPUT] + f"\n... (output truncated, {len(out) - MAX_COMMAND_OUTPUT} chars omitted)"
+    if len(out) > max_output:
+        out = out[:max_output] + f"\n... (output truncated, {len(out) - max_output} chars omitted)"
     return out or f"(exit code {proc.returncode})"
 
 
