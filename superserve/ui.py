@@ -897,6 +897,7 @@ HELP_SECTIONS = [
         ("models pull <name>", "download a model (also hf.co/<user>/<repo>)"),
         ("models search <words>", "find models on Hugging Face"),
         ("models rm <name>", "delete a model to free disk space"),
+        ("models rename <old> <new>", "give a model another name"),
         ("models use <name>", "make a model the default (e.g. openai/gpt-5)"),
         ("models cloud <provider>", "list a cloud provider's models"),
         ("keys set <provider>", "save an API key for cloud models; keys lists them"),

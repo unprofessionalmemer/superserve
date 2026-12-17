@@ -108,6 +108,7 @@ Server
 Models
   superserve models          list downloaded models (size in GiB and GB, tool support)
   superserve models rm X     delete a model to free disk space
+  superserve models rename X Y  give a model another name
   superserve models pull X   download a model (also hf.co/<user>/<repo>)
   superserve models search Q find models on Hugging Face to run locally
   superserve models use X    make a model the default (also openai/gpt-5, …)
@@ -598,7 +599,16 @@ superserve models rm old-model:7b other-model:3b -y     # several, without askin
 ```
 
 It warns when a model is the default, the helpers' model or the one that reads
-references. Models built on the same base share files, so deleting one of them
+references.
+
+Long names, like the ones from Hugging Face, can be shortened:
+
+```bash
+superserve models rename hf.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q6_K coder:7b
+```
+
+Renaming takes no extra space or download (Ollama shares the files). Settings,
+saved chats and pi's model list that used the old name switch to the new one. Models built on the same base share files, so deleting one of them
 can free less than its size.
 
 ### Models from Hugging Face

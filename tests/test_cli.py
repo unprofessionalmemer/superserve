@@ -254,3 +254,64 @@ def test_rm_is_parsed_with_its_aliases():
     for word in ("rm", "remove", "delete"):
         args = cli.build_parser().parse_args(["models", word, "a:1b", "b:2b", "-y"])
         assert args.func is cli.cmd_models_rm and args.names == ["a:1b", "b:2b"] and args.yes
+
+
+# -- renaming models ------------------------------------------------------------------
+def _rename(monkeypatch, tmp_path, old, new, names=("hf.co/a/b-GGUF:Q4_K_M", "ornith:9b")):
+    state = {"names": list(names), "copied": [], "deleted": []}
+    monkeypatch.setattr(cli, "ensure_server", lambda: None)
+    monkeypatch.setattr(cli, "model_details", lambda: [{"name": n, "size": 1, "params": "",
+                                                        "tools": True} for n in state["names"]])
+
+    def copy(src, dst):
+        state["copied"].append((src, dst))
+        state["names"].append(dst if ":" in dst else dst + ":latest")
+    monkeypatch.setattr(cli, "copy_model", copy)
+    monkeypatch.setattr(cli, "delete_model", lambda n: state["deleted"].append(n)
+                        or state["names"].remove(n) or True)
+    monkeypatch.setattr(cli, "AGENT_DIR", tmp_path / "pi")
+    cli.cmd_models_rename(SimpleNamespace(old=old, new=new))
+    return state
+
+
+def test_rename_copies_then_removes_the_old_name(capsys, monkeypatch, tmp_path, isolated_dirs):
+    state = _rename(monkeypatch, tmp_path, "hf.co/a/b-GGUF:Q4_K_M", "coder")
+    assert state["copied"] == [("hf.co/a/b-GGUF:Q4_K_M", "coder")]
+    assert state["deleted"] == ["hf.co/a/b-GGUF:Q4_K_M"]
+    assert "renamed hf.co/a/b-GGUF:Q4_K_M → coder:latest" in capsys.readouterr().out
+
+
+def test_rename_updates_settings_saved_chats_and_pi(capsys, monkeypatch, tmp_path, isolated_dirs):
+    from superserve import config
+    config.set_value("model", "ornith:9b")
+    config.set_value("vision_model", "ornith:9b")
+    config.save_session("s1", "ornith:9b", "/w", [{"role": "user", "content": "hi"}])
+    config.save_session("s2", "other:1b", "/w", [{"role": "user", "content": "hi"}])
+    pi = tmp_path / "pi"
+    pi.mkdir()
+    (pi / "models.json").write_text(json.dumps({"providers": {"ollama": {"models": [
+        {"id": "ornith:9b", "name": "SuperServe (ornith:9b)"}]}}}))
+    _rename(monkeypatch, tmp_path, "ornith:9b", "fast:9b")
+    assert config.get("model") == "fast:9b" and config.get("vision_model") == "fast:9b"
+    assert config.load_session("s1")["model"] == "fast:9b"
+    assert config.load_session("s2")["model"] == "other:1b"
+    pi_model = json.loads((pi / "models.json").read_text())["providers"]["ollama"]["models"][0]
+    assert pi_model == {"id": "fast:9b", "name": "SuperServe (fast:9b)"}
+    out = capsys.readouterr().out
+    assert "the default model" in out and "1 saved chat" in out and "pi's model list" in out
+
+
+def test_rename_refuses_a_taken_name_a_missing_model_and_cloud_models(monkeypatch, tmp_path,
+                                                                       isolated_dirs):
+    with pytest.raises(SystemExit, match="already a model called ornith:9b"):
+        _rename(monkeypatch, tmp_path, "hf.co/a/b-GGUF:Q4_K_M", "ornith:9b")
+    with pytest.raises(SystemExit, match="isn't downloaded"):
+        _rename(monkeypatch, tmp_path, "nope:1b", "x")
+    with pytest.raises(SystemExit, match="cloud models"):
+        _rename(monkeypatch, tmp_path, "openai/gpt-5", "x")
+
+
+def test_rename_is_parsed():
+    for word in ("rename", "mv"):
+        args = cli.build_parser().parse_args(["models", word, "a:1b", "b"])
+        assert args.func is cli.cmd_models_rename and (args.old, args.new) == ("a:1b", "b")

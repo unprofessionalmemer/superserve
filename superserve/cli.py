@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -790,6 +791,104 @@ def cmd_models_rm(args):
         raise SystemExit(1)
 
 
+def copy_model(source, destination):
+    """Ask Ollama to copy a model under another name (the files are shared,
+    so it takes no space). Returns None, or Ollama's error."""
+    req = urllib.request.Request(f"{OLLAMA_ENDPOINT}/api/copy",
+                                 data=json.dumps({"source": source,
+                                                  "destination": destination}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60):
+            return None
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode()).get("error") or f"Ollama said {e.code}"
+        except Exception:
+            return f"Ollama said {e.code}"
+    except Exception as e:
+        return f"couldn't reach Ollama ({e})"
+
+
+def _same_model(a, b):
+    """ornith:9b == ornith:9b, and qwen == qwen:latest."""
+    def full(n):
+        return n if ":" in n.rsplit("/", 1)[-1] else f"{n}:latest"
+    return bool(a) and bool(b) and full(a) == full(b)
+
+
+def _rename_everywhere(old, new):
+    """Point settings, saved chats and pi's config at the new name; returns
+    what was changed, e.g. ["the default model", "3 saved chats"]."""
+    changed = []
+    for key, what in (("model", "the default model"),
+                      ("helper_model", "the helpers' model"),
+                      ("vision_model", "the model that reads references")):
+        if _same_model(config.get(key), old):
+            config.set_value(key, new)
+            changed.append(what)
+    chats = 0
+    for path in config.sessions_dir().glob("*.json"):
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if _same_model(record.get("model"), old):
+            record["model"] = new
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(record))
+            tmp.replace(path)
+            chats += 1
+    if chats:
+        changed.append(f"{chats} saved chat{'s' if chats != 1 else ''}")
+    pi_cfg = AGENT_DIR / "models.json"
+    try:
+        data = json.loads(pi_cfg.read_text())
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        hit = False
+        for provider in (data.get("providers") or {}).values():
+            for m in provider.get("models") or [] if isinstance(provider, dict) else []:
+                if isinstance(m, dict) and _same_model(m.get("id"), old):
+                    m["id"] = new
+                    if m.get("name") == f"SuperServe ({old})":
+                        m["name"] = f"SuperServe ({new})"
+                    hit = True
+        if hit:
+            pi_cfg.write_text(json.dumps(data, indent=2) + "\n")
+            changed.append("pi's model list")
+    return changed
+
+
+def cmd_models_rename(args):
+    """Give a downloaded model another name."""
+    ui = _ui()
+    old, new = args.old, args.new.strip()
+    if providers.is_cloud(old) or providers.is_cloud(new):
+        raise SystemExit("cloud models are named by their provider and can't be renamed")
+    ensure_server()
+    names = [m["name"] for m in model_details()]
+    match = next((n for n in names if _same_model(n, old)), None)
+    if match is None:
+        raise SystemExit(f"{old} isn't downloaded (see them with: superserve models)")
+    if any(_same_model(n, new) for n in names):
+        raise SystemExit(f"there's already a model called {new}; delete it first "
+                         f"(superserve models rm {new}) or pick another name")
+    error = copy_model(match, new)
+    if error:
+        raise SystemExit(f"couldn't rename it: {error}")
+    names = [m["name"] for m in model_details()]
+    final = next((n for n in names if _same_model(n, new)), new)
+    if not delete_model(match):
+        ui.console.print(f"[yellow]copied to {final}, but couldn't remove the old name "
+                         f"(superserve models rm {match})[/]")
+    changed = _rename_everywhere(match, final)
+    ui.console.print(f"[green]✓[/] renamed {match} → [bold]{final}[/]")
+    if changed:
+        ui.console.print(f"[dim]also updated: {', '.join(changed)}[/]")
+
+
 def cmd_models_use(args):
     """Make a model the default for chat and ask."""
     ui = _ui()
@@ -1344,6 +1443,10 @@ def build_parser():
     mp.add_argument("names", nargs="+", metavar="name")
     mp.add_argument("-y", "--yes", action="store_true", help="don't ask first")
     mp.set_defaults(func=cmd_models_rm)
+    mp = msub.add_parser("rename", aliases=["mv"], help="give a model another name")
+    mp.add_argument("old")
+    mp.add_argument("new")
+    mp.set_defaults(func=cmd_models_rename)
     mp = msub.add_parser("search", help="find models on Hugging Face to download")
     mp.add_argument("query", nargs="+")
     mp.add_argument("--limit", type=int, default=12, help="how many to show (default 12)")
