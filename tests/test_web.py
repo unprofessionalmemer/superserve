@@ -412,3 +412,45 @@ def test_nothing_to_shorten_says_to_start_a_new_chat():
         reply = chat.agent_turn("http://h", "m", [{"role": "user", "content": "hi"}], out=Out(),
                                 confirm=lambda n, a: True)
     assert reply == "Here is" and any("Ctrl+L" in t for t in lines)
+
+
+# -- SearXNG refusing JSON ----------------------------------------------------------
+def _refuse(code):
+    import urllib.error
+
+    def fake(req, timeout=None):
+        url = req.full_url
+        if "sear.example" in url:
+            raise urllib.error.HTTPError(url, code, "Forbidden", {}, None)
+        raise web.WebError("offline")  # the free sources, in this test
+    return fake
+
+
+def test_searxng_403_says_how_to_turn_json_on():
+    from unittest import mock
+    with mock.patch.object(web.urllib.request, "urlopen", _refuse(403)):
+        ok, detail = web.check_searxng("https://sear.example")
+    assert not ok and "refused JSON results (403)" in detail and "formats" in detail
+
+
+def test_searxng_429_points_at_the_limiter():
+    from unittest import mock
+    with mock.patch.object(web.urllib.request, "urlopen", _refuse(429)):
+        ok, detail = web.check_searxng("https://sear.example")
+    assert not ok and "limiter" in detail
+
+
+def test_a_failing_searxng_falls_back_to_the_free_sources():
+    from unittest import mock
+    free = [{"title": "Lists", "url": "https://docs.python.org/lists", "snippet": "python lists"}]
+    real_search = web.search
+
+    def fake_search(query, search_url=None, brave_key=None):
+        if search_url:
+            return real_search(query, search_url, brave_key)
+        return free
+    with mock.patch.object(web.urllib.request, "urlopen", _refuse(403)), \
+            mock.patch.object(web, "search", fake_search):
+        text = web.search_text({"query": "python lists"}, "https://sear.example")
+    assert "https://docs.python.org/lists" in text
+    assert "refused JSON results (403)" in text and "Tell the user" in text

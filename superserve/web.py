@@ -228,9 +228,29 @@ def _relevance(result, words):
     return sum(1 for w in words if w[:max(4, len(w) - 2)] in text) / len(words)
 
 
+SEARXNG_JSON_HELP = ("SearXNG answers 403 when JSON results are turned off, which is "
+                     "its default. In the server's settings.yml, add json under "
+                     "search: formats (formats: [html, json]) and restart it.")
+
+
 def _searxng(base, query):
     q = urllib.parse.urlencode({"q": query, "format": "json"})
-    data = _get_json(f"{base.rstrip('/')}/search?{q}")
+    url = f"{base.rstrip('/')}/search?{q}"
+    try:
+        data = _get_json(url)
+    except WebError as e:
+        if " answered 403 " in str(e):
+            raise WebError(f"the SearXNG server {base} refused JSON results (403). "
+                           + SEARXNG_JSON_HELP) from e
+        if " answered 429 " in str(e):
+            raise WebError(f"the SearXNG server {base} is limiting requests (429): its "
+                           "limiter (bot detection) blocks SuperServe. Turn off "
+                           "server: limiter in its settings.yml, or allow your address "
+                           "in its limiter.toml") from e
+        raise
+    except ValueError as e:  # an HTML page instead of JSON
+        raise WebError(f"the SearXNG server {base} didn't answer with JSON. "
+                       + SEARXNG_JSON_HELP) from e
     return [{"title": r.get("title", ""), "url": r.get("url", ""), "snippet": r.get("content", "")}
             for r in data.get("results", [])]
 
@@ -295,14 +315,25 @@ FREE_SOURCES_NOTE = ("(Searched Stack Overflow, MDN, Wikipedia, DuckDuckGo insta
 def search_text(args, search_url=None, brave_key=None):
     """web_search's output for the model."""
     query = args.get("query", "")
+    problem = None
     try:
         results = search(query, search_url, brave_key)
     except WebError as e:
-        return f"Error: {e}"
+        if not search_url:
+            return f"Error: {e}"
+        # The SearXNG server failed: search the other way instead of not at all.
+        problem = (f"(The full web search failed, so the free sources were used: {e} "
+                   "Tell the user this once.)")
+        search_url = None
+        try:
+            results = search(query, None, brave_key)
+        except WebError as e2:
+            return f"Error: {e2}\n{problem}"
     if not results:
         return (f"No results for {query!r}. Try other words, or read a page you know "
                 "the address of with web_fetch."
-                + ("\n" + FREE_SOURCES_NOTE if not search_url and not brave_key else ""))
+                + ("\n" + FREE_SOURCES_NOTE if not search_url and not brave_key else "")
+                + ("\n" + problem if problem else ""))
     lines = [f"Results for {query!r}:"]
     for n, r in enumerate(results, 1):
         snippet = " ".join(r["snippet"].split())
@@ -314,7 +345,18 @@ def search_text(args, search_url=None, brave_key=None):
         lines.append("Read a result with web_fetch (its url).")
     if not search_url and not brave_key:
         lines.append(FREE_SOURCES_NOTE)
+    if problem:
+        lines.append(problem)
     return "\n".join(lines)
+
+
+def check_searxng(base):
+    """(ok, detail) for a SearXNG server: does it answer a search with JSON?"""
+    try:
+        results = _searxng(base, "python")
+    except WebError as e:
+        return False, str(e)
+    return True, f"{base} ({len(results)} results for a test search)"
 
 
 # -- reading pages -----------------------------------------------------------

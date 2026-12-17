@@ -315,6 +315,21 @@ and `web_fetch` reads a page as plain text (long pages in pieces).
   web search, point `search_url` at a [SearXNG](https://docs.searxng.org)
   server (you can run one yourself), or put a Brave Search API key in the
   `BRAVE_API_KEY` environment variable.
+- **SearXNG needs JSON turned on.** SuperServe reads its results as JSON,
+  which SearXNG refuses (403 Forbidden) until its `settings.yml` allows it:
+
+  ```yaml
+  search:
+    formats:
+      - html
+      - json
+  ```
+
+  Restart SearXNG afterwards. If its limiter (bot detection) is on, it may
+  answer 429 instead; allow your address in `limiter.toml` or turn
+  `server: limiter` off for a private server. `superserve doctor` tests the
+  server. While it fails, searches use the free sources and the agent tells
+  you why.
 - **Pages:** scripts, styles and navigation are dropped, code keeps its
   layout, and Stack Overflow questions come with their best answers.
 - **It asks before opening a page** that neither you nor a search result

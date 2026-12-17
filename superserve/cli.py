@@ -508,6 +508,19 @@ def _context_row(ui, table, running):
                      "restart the server: superserve down && superserve up")
 
 
+def _search_row(ui, t):
+    url = config.get("search_url")
+    if not url:
+        ui.check_row(t, None, "web search", "free sources (set search_url for full web search)")
+        return
+    from . import web
+    ok, detail = web.check_searxng(url)
+    ui.check_row(t, ok, "web search", detail if ok else f"SearXNG: {detail}",
+                 None if ok else "add json to search: formats in the server's settings.yml"
+                 if "JSON" in detail else "check the server, or superserve config set "
+                 "search_url \"\"")
+
+
 def cmd_doctor(args):
     """Check that all required pieces are present, with fixes."""
     ui = _ui()
@@ -534,6 +547,7 @@ def cmd_doctor(args):
         ui.check_row(t, None, "default model", f"{model} (start the server to check it)")
     _context_row(ui, t, running)
     _keys_row(ui, t)
+    _search_row(ui, t)
     ui.check_row(t, is_proxy_running() or None, "pi proxy",
                  "running" if is_proxy_running() else "not running (only pi needs it)")
     pi_path = _which("pi")
