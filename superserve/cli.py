@@ -556,10 +556,44 @@ def cmd_doctor(args):
 # ---------------------------------------------------------------------------
 
 def _human_size(n):
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if n < 1024 or unit == "TB":
-            return f"{n:.1f} {unit}" if unit in ("GB", "TB") else f"{n:.0f} {unit}"
+    """Binary units, labelled as such: 4.9 GiB."""
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit in ("GiB", "TiB") else f"{n:.0f} {unit}"
         n /= 1024
+
+
+def _decimal_size(n):
+    """Decimal units, as disks and file managers count: 5.2 GB."""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit in ("GB", "TB") else f"{n:.0f} {unit}"
+        n /= 1000
+
+
+def _both_sizes(n):
+    return f"{_human_size(n)} [dim]({_decimal_size(n)})[/]"
+
+
+def ollama_models_dir():
+    """Where Ollama keeps downloaded models, if it can be found."""
+    from pathlib import Path
+    candidates = [os.environ.get("OLLAMA_MODELS"), Path.home() / ".ollama" / "models",
+                  "/usr/share/ollama/.ollama/models", "/var/lib/ollama/models"]
+    for c in candidates:
+        if c and Path(c).is_dir():
+            return Path(c)
+    return None
+
+
+def _disk_line(models):
+    total = sum(m["size"] for m in models)
+    line = f"{len(models)} model{'s' if len(models) != 1 else ''}: {_both_sizes(total)}"
+    where = ollama_models_dir()
+    if where is not None:
+        free = shutil.disk_usage(where).free
+        line += f" · {_both_sizes(free)} free on that disk"
+    return line
 
 
 def cmd_models(args):
@@ -574,16 +608,21 @@ def cmd_models(args):
                          f"{DEFAULT_MODEL}[/]")
         return
     table = Table(box=None, padding=(0, 2), header_style="dim")
-    table.add_column("")
-    table.add_column("model", style="bold")
-    table.add_column("params", justify="right")
-    table.add_column("size", justify="right")
-    table.add_column("tools", justify="center")
+    table.add_column("", no_wrap=True)
+    table.add_column("model", style="bold", overflow="fold", ratio=1)
+    table.add_column("params", justify="right", no_wrap=True)
+    table.add_column("size", justify="right", no_wrap=True)
+    table.add_column("", justify="right", style="dim", no_wrap=True)
+    table.add_column("tools", justify="center", no_wrap=True)
+    biggest = max(m["size"] for m in details) or 1
     for m in details:
         tools = {True: "[green]✓[/]", False: "[red]✗[/]", None: "[dim]?[/]"}[m["tools"]]
+        bar = "█" * max(1, round(8 * m["size"] / biggest))
         table.add_row("[cyan]●[/]" if m["name"] == default else "", m["name"],
-                      m["params"], _human_size(m["size"]), tools)
+                      m["params"], _both_sizes(m["size"]), bar, tools)
     ui.console.print(table)
+    ui.console.print(f"[dim]{_disk_line(details)} · delete one with: "
+                     "superserve models rm <name>[/]")
     ui.console.print("[dim]● default · chat and ask need a model with tools ✓ · "
                      "change the default with: superserve models use <name>[/]")
 
@@ -669,6 +708,72 @@ def cmd_models_search(args):
     gpu = f"your {hf.human_size(vram)} GPU" if vram else "a typical GPU"
     ui.console.print(f"[dim]pick: the quantization that fits {gpu} · tools ✓ needed for "
                      "chat · download with: superserve models pull hf.co/<user>/<repo>[/]")
+
+
+def _in_use(name):
+    """What a model is used for here, e.g. ["the default model"]."""
+    roles = []
+    for key, what in (("model", "the default model"),
+                      ("helper_model", "accelerated generation's helpers"),
+                      ("vision_model", "reading references (images)")):
+        value = config.get(key)
+        if value and (value == name or f"{value}:latest" == name):
+            roles.append(what)
+    return roles
+
+
+def delete_model(name):
+    """Ask Ollama to delete a model; True if it did."""
+    req = urllib.request.Request(f"{OLLAMA_ENDPOINT}/api/delete",
+                                 data=json.dumps({"model": name}).encode(),
+                                 headers={"Content-Type": "application/json"}, method="DELETE")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def cmd_models_rm(args):
+    """Delete downloaded models to free disk space."""
+    ui = _ui()
+    ensure_server()
+    details = {m["name"]: m for m in model_details()}
+    chosen, missing = [], []
+    for name in args.names:
+        match = details.get(name) or details.get(f"{name}:latest")
+        (chosen.append(match) if match else missing.append(name))
+    for name in missing:
+        ui.console.print(f"[yellow]{name} isn't downloaded[/] (see them with: superserve models)")
+    if not chosen:
+        raise SystemExit(1)
+    total = sum(m["size"] for m in chosen)
+    for m in chosen:
+        ui.console.print(f"  {m['name']}  {_both_sizes(m['size'])}")
+        for role in _in_use(m["name"]):
+            ui.console.print(f"    [yellow]used for {role}: pick another with "
+                             "superserve models use / config set[/]")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise SystemExit("not deleting without -y (no terminal to ask)")
+        answer = input(f"Delete {'these' if len(chosen) > 1 else 'it'}, freeing up to "
+                       f"{_human_size(total)} ({_decimal_size(total)})? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            ui.console.print("Nothing deleted.")
+            return
+    freed, failed = 0, []
+    for m in chosen:
+        if delete_model(m["name"]):
+            freed += m["size"]
+            ui.console.print(f"[green]✓[/] deleted {m['name']}")
+        else:
+            failed.append(m["name"])
+            ui.console.print(f"[red]✗ couldn't delete {m['name']}[/]")
+    if freed:
+        ui.console.print(f"[dim]freed up to {_human_size(freed)} ({_decimal_size(freed)}); "
+                         "models sharing files with others free less[/]")
+    if failed:
+        raise SystemExit(1)
 
 
 def cmd_models_use(args):
@@ -1220,6 +1325,11 @@ def build_parser():
     mp = msub.add_parser("use", help="make a model the default for chat and ask")
     mp.add_argument("name")
     mp.set_defaults(func=cmd_models_use)
+    mp = msub.add_parser("rm", aliases=["remove", "delete"],
+                         help="delete downloaded models to free disk space")
+    mp.add_argument("names", nargs="+", metavar="name")
+    mp.add_argument("-y", "--yes", action="store_true", help="don't ask first")
+    mp.set_defaults(func=cmd_models_rm)
     mp = msub.add_parser("search", help="find models on Hugging Face to download")
     mp.add_argument("query", nargs="+")
     mp.add_argument("--limit", type=int, default=12, help="how many to show (default 12)")

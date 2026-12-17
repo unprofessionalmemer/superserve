@@ -1,6 +1,7 @@
 """Basic tests for the SuperServe CLI."""
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from superserve.cli import DEFAULT_MODEL, PROXY_COMPAT_ENDPOINT
 
@@ -187,3 +188,69 @@ def test_the_process_is_called_superserve(tmp_path):
                                                  "PYTHONPATH": str(Path(cli.__file__).resolve().parent.parent)}).stdout
     if sys.platform.startswith("linux"):
         assert out.split() == ["True", "superserve"]
+
+
+# -- model sizes and deleting models -------------------------------------------------
+GIB = 1024 ** 3
+MODELS = [{"name": "big:14b", "size": int(8.4 * GIB), "params": "14.8B", "tools": True},
+          {"name": "ornith:9b", "size": int(5.2 * GIB), "params": "9.0B", "tools": True},
+          {"name": "old:latest", "size": int(4.4 * GIB), "params": "7.6B", "tools": False}]
+
+
+def test_sizes_say_which_unit():
+    assert cli._human_size(int(5.2 * GIB)) == "5.2 GiB"
+    assert cli._decimal_size(int(5.2 * GIB)) == "5.6 GB"
+    assert cli._human_size(3 * 1024 ** 2) == "3 MiB"
+
+
+def test_models_list_shows_gib_gb_and_the_total(capsys, monkeypatch, isolated_dirs):
+    monkeypatch.setattr(cli, "ensure_server", lambda: None)
+    monkeypatch.setattr(cli, "model_details", lambda: MODELS)
+    monkeypatch.setattr(cli, "ollama_models_dir", lambda: None)
+    cli.cmd_models(None)
+    out = capsys.readouterr().out
+    assert "8.4 GiB (9.0 GB)" in out and "5.2 GiB (5.6 GB)" in out
+    assert "3 models: 18.0 GiB (19.3 GB)" in out
+    assert "superserve models rm" in out
+
+
+def _rm(monkeypatch, names, yes=True, answer="y"):
+    deleted = []
+    monkeypatch.setattr(cli, "ensure_server", lambda: None)
+    monkeypatch.setattr(cli, "model_details", lambda: MODELS)
+    monkeypatch.setattr(cli, "delete_model", lambda name: deleted.append(name) or True)
+    monkeypatch.setattr("builtins.input", lambda prompt="": answer)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True, raising=False)
+    cli.cmd_models_rm(SimpleNamespace(names=names, yes=yes))
+    return deleted
+
+
+def test_rm_deletes_and_says_how_much_was_freed(capsys, monkeypatch, isolated_dirs):
+    assert _rm(monkeypatch, ["big:14b", "old"]) == ["big:14b", "old:latest"]
+    out = capsys.readouterr().out
+    assert "deleted big:14b" in out and "freed up to 12.8 GiB (13.7 GB)" in out
+
+
+def test_rm_asks_first_and_no_keeps_everything(capsys, monkeypatch, isolated_dirs):
+    assert _rm(monkeypatch, ["big:14b"], yes=False, answer="n") == []
+    assert "Nothing deleted" in capsys.readouterr().out
+    assert _rm(monkeypatch, ["big:14b"], yes=False, answer="y") == ["big:14b"]
+
+
+def test_rm_warns_when_the_model_is_in_use(capsys, monkeypatch, isolated_dirs):
+    from superserve import config
+    config.set_value("model", "ornith:9b")
+    _rm(monkeypatch, ["ornith:9b"])
+    assert "used for the default model" in capsys.readouterr().out
+
+
+def test_rm_of_a_model_that_isnt_there(capsys, monkeypatch, isolated_dirs):
+    with pytest.raises(SystemExit):
+        _rm(monkeypatch, ["nope:1b"])
+    assert "nope:1b isn't downloaded" in capsys.readouterr().out
+
+
+def test_rm_is_parsed_with_its_aliases():
+    for word in ("rm", "remove", "delete"):
+        args = cli.build_parser().parse_args(["models", word, "a:1b", "b:2b", "-y"])
+        assert args.func is cli.cmd_models_rm and args.names == ["a:1b", "b:2b"] and args.yes

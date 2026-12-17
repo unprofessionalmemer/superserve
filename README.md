@@ -106,7 +106,8 @@ Server
   superserve update          update SuperServe (--check: only see if there's one)
 
 Models
-  superserve models          list downloaded models (size, tool support)
+  superserve models          list downloaded models (size in GiB and GB, tool support)
+  superserve models rm X     delete a model to free disk space
   superserve models pull X   download a model (also hf.co/<user>/<repo>)
   superserve models search Q find models on Hugging Face to run locally
   superserve models use X    make a model the default (also openai/gpt-5, …)
@@ -540,6 +541,20 @@ superserve models pull qwen2.5-coder:14b
 superserve models use qwen2.5-coder:14b      # default for chat and ask
 superserve pi install -m qwen2.5-coder:14b   # and for pi
 ```
+
+`superserve models` shows each model's size in GiB (what Ollama and most Linux
+tools count) and GB (what disks and file managers count), with a bar to spot
+the big ones, plus the total and the free space where Ollama keeps them. To
+free space, delete models you don't use:
+
+```bash
+superserve models rm deepseek-coder-v2:lite             # asks first
+superserve models rm old-model:7b other-model:3b -y     # several, without asking
+```
+
+It warns when a model is the default, the helpers' model or the one that reads
+references. Models built on the same base share files, so deleting one of them
+can free less than its size.
 
 ### Models from Hugging Face
 
