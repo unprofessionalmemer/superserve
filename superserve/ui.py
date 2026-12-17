@@ -884,6 +884,7 @@ HELP_SECTIONS = [
         ("up / down", "start / stop the model server and the pi proxy"),
         ("status", "what is running and installed"),
         ("doctor", "check the whole setup and suggest fixes"),
+        ("update", "update SuperServe (--check: only see if there's one)"),
     ]),
     ("Models", [
         ("models", "list downloaded models"),

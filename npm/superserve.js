@@ -7,6 +7,7 @@
 "use strict";
 
 const { spawnSync } = require("child_process");
+const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -21,6 +22,21 @@ const binDir = path.join(venv, isWin ? "Scripts" : "bin");
 const venvPython = path.join(binDir, isWin ? "python.exe" : "python");
 const entry = path.join(binDir, isWin ? "superserve.exe" : "superserve");
 const stamp = path.join(venv, ".superserve-npm-version");
+
+// What's installed is marked with the version and a fingerprint of the
+// Python files, so an update reinstalls even when the version number
+// didn't change.
+function fingerprint() {
+  const hash = crypto.createHash("sha1");
+  const dir = path.join(pkgRoot, "superserve");
+  for (const name of fs.readdirSync(dir).filter((n) => n.endsWith(".py")).sort()) {
+    hash.update(name);
+    hash.update(fs.readFileSync(path.join(dir, name)));
+  }
+  hash.update(fs.readFileSync(path.join(pkgRoot, "pyproject.toml")));
+  return `${version} ${hash.digest("hex").slice(0, 12)}`;
+}
+const wanted = fingerprint();
 
 function fail(msg) {
   process.stderr.write(`superserve: ${msg}\n`);
@@ -51,7 +67,9 @@ function setUp() {
          "  Install it (e.g. `sudo apt install python3 python3-venv`), or point\n" +
          "  SUPERSERVE_PYTHON at a python3 binary, then run superserve again.");
   }
-  process.stderr.write(`Setting up SuperServe ${version} (first run only)…\n`);
+  process.stderr.write(fs.existsSync(venvPython)
+    ? `Updating SuperServe's Python environment (${version})…\n`
+    : `Setting up SuperServe ${version} (first run only)…\n`);
   if (!fs.existsSync(venvPython)) {
     fs.mkdirSync(path.dirname(venv), { recursive: true });
     if (!run(python, ["-m", "venv", venv])) {
@@ -65,13 +83,15 @@ function setUp() {
                         "--upgrade", pkgRoot])) {
     fail("installing SuperServe's Python package failed (see the error above).");
   }
-  fs.writeFileSync(stamp, version + "\n");
-  process.stderr.write("Done. Run `superserve setup` once to download Ollama and a model.\n\n");
+  const first = installed === null;
+  fs.writeFileSync(stamp, wanted + "\n");
+  process.stderr.write(first ? "Done. Run `superserve setup` once to download Ollama and a model.\n\n"
+                             : "Done.\n\n");
 }
 
 let installed = null;
 try { installed = fs.readFileSync(stamp, "utf8").trim(); } catch (_) { /* first run */ }
-if (installed !== version || !fs.existsSync(entry)) setUp();
+if (installed !== wanted || !fs.existsSync(entry)) setUp();
 
 const r = spawnSync(entry, process.argv.slice(2), { stdio: "inherit" });
 if (r.error) fail(r.error.message);

@@ -1023,6 +1023,53 @@ def cmd_providers_test(args):
         ui.console.print(f"[dim]use one: superserve -m {name}/{ids[0]}[/]")
 
 
+def cmd_update(args):
+    """Update SuperServe to the newest version, however it was installed."""
+    from . import update
+    ui = _ui()
+    try:
+        method = update.updater()
+        with ui.console.status("Checking for updates…", spinner="dots"):
+            status = method.status()
+    except update.UpdateError as e:
+        ui.console.print(f"[red]✗ {e}[/]")
+        raise SystemExit(1)
+    how = {"source": f"from source in {getattr(method, 'root', '')}",
+           "npm": "with npm", "pip": "with pip"}[method.name]
+    current, latest = update._short(status["current"]), update._short(status["latest"])
+    if not status["behind"]:
+        ui.console.print(f"[green]✓[/] SuperServe is up to date ({current}, installed {how})")
+        return
+    if status.get("unknown"):
+        ui.console.print(f"Installed {how}; couldn't tell which version, so "
+                         + ("there may be an update." if args.check
+                            else "reinstalling the newest one."))
+    elif status["changes"]:
+        n = len(status["changes"])
+        ui.console.print(f"[bold]{n} update{'s' * (n != 1)}[/] ({current} → {latest}):")
+        for line in status["changes"][:15]:
+            ui.console.print(f"  [dim]{line[:7]}[/] {line[8:]}")
+        if n > 15:
+            ui.console.print(f"  [dim]… and {n - 15} more[/]")
+    else:
+        ui.console.print(f"[bold]An update is available[/] ({current} → {latest})")
+    if args.check:
+        ui.console.print("[dim]install it with: superserve update[/]")
+        return
+    try:
+        method.update(status, lambda text: ui.console.print(f"[dim]{text}[/]"))
+    except update.UpdateError as e:
+        ui.console.print(f"[red]✗ {e}[/]")
+        raise SystemExit(1)
+    if is_proxy_running():
+        ui.console.print("[dim]restarting the pi proxy so it runs the new version[/]")
+        cmd_stop_proxy(args)
+        cmd_serve(args)
+    ui.console.print("[green]✓[/] SuperServe is updated"
+                     + (f" to {latest}" if status["latest"] else "")
+                     + ". [dim]Chats already open keep the old version until restarted.[/]")
+
+
 def _chat_options(p):
     p.add_argument("-m", "--model", default=None,
                    help="model to use (default: the configured one, see `superserve models`)")
@@ -1058,6 +1105,9 @@ def build_parser():
             epilog='Input piped in is added to the question: cat app.py | superserve ask "explain this"')
     _chat_options(p)
     p.add_argument("prompt", nargs="*", help="the question")
+
+    p = add("update", cmd_update, "Update SuperServe to the newest version.")
+    p.add_argument("--check", action="store_true", help="only say whether there's an update")
 
     add("up", cmd_up, "Start the model server and the pi proxy.")
     add("down", cmd_down, "Stop the model server and the pi proxy.")

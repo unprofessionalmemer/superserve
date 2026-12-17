@@ -44,7 +44,6 @@ superserve setup       # once: download Ollama and a model, set up pi
 superserve             # chat with the agent in the current folder
 ```
 
-Run the same command again to update.
 
 From GitHub, using pip:
 
@@ -62,6 +61,26 @@ cd ~/.SuperServe && ./install.sh
 
 `superserve` is on your `PATH`, so run it from whichever project you're working
 in. The chat starts the model server by itself if it isn't running.
+
+### Updating
+
+```bash
+superserve update            # install the newest version
+superserve update --check    # only say whether there's one
+```
+
+It works out how SuperServe was installed and updates it the same way:
+
+- **From source:** it moves the clone forward to its remote branch and lists
+  the new commits. If the dependencies changed, it reinstalls them into
+  `.venv`. Your own commits and uncommitted changes are never overwritten; if
+  they're in the way, it says so and stops.
+- **With npm:** it runs `npm install -g github:unprofessionalmemer/superserve`
+  again, and the launcher then refreshes its Python environment.
+- **With pip:** it reinstalls from the address you installed from.
+
+If the pi proxy is running, it's restarted so it runs the new version. Chats
+that are already open keep the old version until you restart them.
 
 To use SuperServe's model inside pi instead, run `superserve up`, then in pi run
 `/reload` and pick the SuperServe model with `/model` (or `Ctrl+P`).
@@ -83,6 +102,7 @@ Server
   superserve up / down       start / stop the model server and the pi proxy
   superserve status          what is running and installed
   superserve doctor          check the whole setup and suggest fixes
+  superserve update          update SuperServe (--check: only see if there's one)
 
 Models
   superserve models          list downloaded models (size, tool support)
