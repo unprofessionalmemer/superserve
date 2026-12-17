@@ -214,6 +214,36 @@ def _split_quote(text):
     return "\n  ".join(lines[:n]), "\n".join(lines[n:]).strip()
 
 
+ELABORATE = ("Elaborate on this part of your reply: go into more depth, and give "
+             "examples where they help.\n\n")
+
+
+def elaborated(text):
+    """The quoted text of an Elaborate request, or None for other messages."""
+    if not text.startswith(ELABORATE):
+        return None
+    lines = text[len(ELABORATE):].split("\n")
+    return "\n".join(line[2:] if line.startswith("> ") else line.lstrip(">")
+                     for line in lines).strip()
+
+
+class ElaborateLine(Static):
+    """An Elaborate request in the chat, kept short: the model gets the whole
+    instruction, the chat shows "↪ User requested elaboration: …"."""
+
+    SHOWN = 140  # characters of the selection shown
+
+    def __init__(self, about, text=None):
+        self.text = text or ELABORATE + quote(about)
+        flat = " ".join(about.split())
+        if len(flat) > self.SHOWN:
+            flat = flat[:self.SHOWN].rstrip() + "…"
+        t = Text("↪ ", style="dim")
+        t.append("User requested elaboration: ", style="dim")
+        t.append(flat, style="dim italic")
+        super().__init__(t, classes="elaborate")
+
+
 class Note(Static):
     """A line from SuperServe itself (command output, errors, notices)."""
 
@@ -954,6 +984,7 @@ class SuperServeApp(App):
             scrollbar-size-vertical: 1; }
     #side.hidden { display: none; }
     .user { margin: 1 0 0 0; }
+    .elaborate { margin: 1 0 0 1; }
     .tool { margin: 0 0 0 1; }
     .thinking { margin: 0 0 0 1; }
     .code { margin: 0 0 1 1; padding: 0 1; background: $boost; }
@@ -1659,12 +1690,13 @@ class SuperServeApp(App):
             self.set_replying(None)
         await self.send(text)
 
-    async def send(self, text):
-        """Send a message from the user (typed, or picked from a menu)."""
+    async def send(self, text, shown=None):
+        """Send a message from the user (typed, or picked from a menu).
+        `shown` is the widget the chat shows for it (default: the text)."""
         self.current_md = None
         message = self.session.user_message(text)
         self._show_references()
-        await self.chat_log.mount(UserMessage(text, message.get("references")))
+        await self.chat_log.mount(shown or UserMessage(text, message.get("references")))
         self.chat_log.scroll_end(animate=False)
         self.chat_log.anchor()
         self.run_agent(message)
@@ -1729,7 +1761,10 @@ class SuperServeApp(App):
             if role == "user":
                 if str(m.get("content", "")).startswith(chat.AUTO_PREFIX):
                     continue  # SuperServe's own reminder to the model
-                self.chat_log.mount(UserMessage(str(m.get("content", "")), m.get("references")))
+                content = str(m.get("content", ""))
+                about = elaborated(content)
+                self.chat_log.mount(ElaborateLine(about, content) if about is not None
+                                    else UserMessage(content, m.get("references")))
             elif role == "assistant":
                 for tc in m.get("tool_calls") or []:
                     fn = tc.get("function") or {}
@@ -1892,8 +1927,8 @@ class SuperServeApp(App):
             self.notify("SuperServe is still answering. Ask again when it's done.",
                         severity="warning")
             return
-        await self.send("Elaborate on this part of your reply: go into more depth, and "
-                        "give examples where they help.\n\n" + quote(text))
+        line = ElaborateLine(text)
+        await self.send(line.text, shown=line)
 
     def on_click(self, event):
         if getattr(event.widget, "id", None) == "replying" and self.replying_to:

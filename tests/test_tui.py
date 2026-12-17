@@ -765,3 +765,40 @@ class SlowStreamFor:
             time.sleep(0.05)
             yield f'data: {json.dumps({"choices": [{"delta": {"content": "word "}}]})}\n'.encode()
         yield b"data: [DONE]\n"
+
+
+def test_elaborate_shows_one_short_line_in_the_chat():
+    async def t(pilot, app):
+        md = await _answered(pilot, app)
+        await _select(pilot, md, 0, 5)
+        await _right_click(pilot, md)
+        await _pick(pilot, app, "Elaborate")
+        await _until(pilot, lambda: not app.running and len(app.session.history) >= 4)
+        line = app.query_one(tui.ElaborateLine)
+        assert _plain(line).strip() == "↪ User requested elaboration: Short"
+        assert len(app.query(tui.UserMessage)) == 1        # only the first message
+        sent = app.session.history[-2]["content"]
+        assert sent == tui.ELABORATE + "> Short"           # the model gets it all
+    _run([_text_reply("Short answer."), _text_reply("Longer answer.")], t)
+
+
+def test_a_resumed_chat_shows_elaborate_requests_the_same_way():
+    record = {"id": "20261217-000000-abcd", "title": "caching", "messages": [
+        {"role": "user", "content": "explain caching"},
+        {"role": "assistant", "content": "It keeps results."},
+        {"role": "user", "content": tui.ELABORATE + "> It keeps\n> results."},
+        {"role": "assistant", "content": "More detail."}]}
+
+    async def t(pilot, app):
+        await pilot.pause(0.3)
+        line = app.query_one(tui.ElaborateLine)
+        assert "User requested elaboration: It keeps results." in _plain(line)
+        assert [_plain(u).strip() for u in app.query(tui.UserMessage)] == ["› explain caching"]
+    _run([], t, resume=record)
+
+
+def test_long_selections_are_cut_short_in_the_line():
+    line = tui.ElaborateLine("word " * 100)
+    assert line.text.endswith("> " + ("word " * 100).strip())   # all of it is sent
+    assert tui.elaborated(line.text) == ("word " * 100).strip()
+    assert tui.elaborated("just a message") is None
