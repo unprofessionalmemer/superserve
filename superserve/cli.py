@@ -62,12 +62,27 @@ def _which(cmd):
     return shutil.which(cmd)
 
 
+# Where Ollama's program is when it isn't on PATH (e.g. SuperServe started
+# from somewhere that didn't load the shell's profile): Homebrew on Apple
+# silicon and Intel Macs, and inside the macOS app.
+OLLAMA_ELSEWHERE = ("/opt/homebrew/bin/ollama", "/usr/local/bin/ollama",
+                    "/Applications/Ollama.app/Contents/Resources/ollama",
+                    "~/Applications/Ollama.app/Contents/Resources/ollama")
+
+
 def _ollama_bin():
     """Return the path to the ollama binary, preferring the user-local copy."""
     local = LOCAL_OLlama_DIR / "bin" / "ollama"
     if local.is_file():
         return str(local)
-    return _which("ollama") or "ollama"
+    found = _which("ollama")
+    if found:
+        return found
+    for path in OLLAMA_ELSEWHERE:
+        path = os.path.expanduser(path)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return "ollama"
 
 
 def _run(args, capture=False, check=True):
@@ -376,8 +391,10 @@ def cmd_stop(args):
     if _wait_for(lambda: not is_ollama_running(), seconds=5):
         ui.console.print("[green]✓[/] model server stopped")
     else:
-        ui.console.print("[yellow]the model server is still answering[/] "
-                         "[dim](it may be a system service: try systemctl stop ollama)[/]")
+        hint = ("the Ollama app restarts it: quit Ollama from the menu bar"
+                if sys.platform == "darwin"
+                else "it may be a system service: try systemctl stop ollama")
+        ui.console.print(f"[yellow]the model server is still answering[/] [dim]({hint})[/]")
 
 
 def cmd_serve(args):
@@ -975,6 +992,21 @@ def cmd_config_path(args):
 OLLAMA_RELEASES = "https://github.com/ollama/ollama/releases"
 
 
+def _install_ollama_mac():
+    """macOS: Ollama through Homebrew (no sudo), or point at the app."""
+    brew = _which("brew") or next((b for b in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
+                                   if os.path.isfile(b)), None)
+    if not brew:
+        print("Install Ollama for macOS from https://ollama.com/download (open the app once),")
+        print("or install Homebrew (https://brew.sh) and run superserve setup again.")
+        return False
+    print("Installing Ollama with Homebrew (brew install ollama) …")
+    if subprocess.run([brew, "install", "ollama"]).returncode != 0:
+        print("Homebrew couldn't install Ollama. Get it from https://ollama.com/download")
+        return False
+    return cmd_instance_has_ollama()
+
+
 def install_ollama_locally():
     """Download Ollama's Linux build into LOCAL_OLlama_DIR (no sudo needed).
     Returns True on success."""
@@ -982,8 +1014,10 @@ def install_ollama_locally():
     import tempfile
     arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
         platform.machine().lower())
+    if sys.platform == "darwin":
+        return _install_ollama_mac()
     if sys.platform != "linux" or not arch:
-        print("SuperServe can only download Ollama by itself on Linux (x86-64 or ARM).")
+        print("SuperServe can only download Ollama by itself on Linux and macOS.")
         print("Install it from https://ollama.com, then run: superserve setup")
         return False
     for tool in ("curl", "tar", "zstd"):
@@ -1015,7 +1049,9 @@ def cmd_install(args):
         print(f"Ollama is already installed ({_ollama_bin()}).")
         return True
     print("Ollama isn't installed. Installing it for your user only (no sudo).")
-    return install_ollama_locally()
+    if not install_ollama_locally():
+        raise SystemExit(1)
+    return True
 
 
 def cmd_pull(args):

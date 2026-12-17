@@ -64,7 +64,9 @@ function setUp() {
   const python = findPython();
   if (!python) {
     fail("SuperServe needs Python 3.9 or newer (with the venv module).\n" +
-         "  Install it (e.g. `sudo apt install python3 python3-venv`), or point\n" +
+         (process.platform === "darwin"
+           ? "  Install it (`xcode-select --install` or `brew install python`), or point\n"
+           : "  Install it (e.g. `sudo apt install python3 python3-venv`), or point\n") +
          "  SUPERSERVE_PYTHON at a python3 binary, then run superserve again.");
   }
   process.stderr.write(fs.existsSync(venvPython)
@@ -74,7 +76,9 @@ function setUp() {
     fs.mkdirSync(path.dirname(venv), { recursive: true });
     if (!run(python, ["-m", "venv", venv])) {
       fail(`couldn't create a Python environment in ${venv}.\n` +
-           "  On Debian/Ubuntu: sudo apt install python3-venv");
+           (process.platform === "darwin"
+             ? "  Try another Python: brew install python, then run superserve again."
+             : "  On Debian/Ubuntu: sudo apt install python3-venv"));
     }
   }
   run(venvPython, ["-m", "pip", "install", "--quiet", "--disable-pip-version-check",

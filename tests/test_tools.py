@@ -247,8 +247,9 @@ def test_commands_run_without_the_terminal():
     must not steal the chat's keys and mouse codes (they'd show up as text)."""
     from superserve import tools
     assert tools._bash({"command": "tty"}).startswith("not a tty")
-    out = tools._bash({"command": "python3 -c \"import os; os.open('/dev/tty', os.O_RDONLY)\""})
-    assert "No such device or address" in out or "OSError" in out
+    import sys
+    out = tools._bash({"command": f"{sys.executable} -c \"import os; os.open('/dev/tty', os.O_RDONLY)\""})
+    assert "OSError" in out  # ENXIO: "No such device or address" (Linux), "Device not configured" (macOS)
 
 
 def test_sudo_asking_for_a_password_gets_a_hint(monkeypatch):
@@ -270,12 +271,10 @@ def test_a_timed_out_command_takes_its_children_with_it(tmp_path):
     assert "timed out" in out
     child = int(pid_file.read_text())
     time.sleep(0.2)
-    try:
-        os.kill(child, 0)
-        alive = open(f"/proc/{child}/stat").read().split()[2] != "Z"
-    except (ProcessLookupError, FileNotFoundError):
-        alive = False
-    assert not alive
+    import subprocess
+    state = subprocess.run(["ps", "-p", str(child), "-o", "stat="], capture_output=True,
+                           text=True).stdout.strip()   # works on Linux and macOS
+    assert state == "" or state.startswith("Z")       # gone, or a zombie awaiting its parent
 
 
 def test_sudo_never_asks_for_a_password(tmp_path, monkeypatch):

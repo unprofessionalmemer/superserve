@@ -26,8 +26,11 @@ executes the tool and reads the result.
 ## Requirements
 
 - Linux or macOS, with **Python 3.9+**
-- **Ollama**: `superserve setup` downloads it for you on Linux (no sudo), or
-  install it yourself from [ollama.com](https://ollama.com)
+- **Ollama**: `superserve setup` installs it for you: on Linux it downloads
+  it into your home folder (no sudo), on macOS it uses Homebrew. Or install it
+  yourself from [ollama.com](https://ollama.com) (the macOS app works too:
+  SuperServe finds it even when `ollama` isn't on your `PATH`)
+- On macOS, the built-in `python3` (from `xcode-select --install`) is enough
 - A GPU or CPU with enough resources for the model (see below)
 - Optional: the **pi** coding agent, to use SuperServe's model inside pi
 

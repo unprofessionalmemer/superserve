@@ -6,6 +6,7 @@ import io
 import json
 import threading
 import time
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -632,3 +633,26 @@ def test_a_helper_server_on_an_old_port_is_stopped_first(monkeypatch):
     monkeypatch.setattr(accel, "server_up", lambda host: True)
     host = accel.ensure_helper_server({"parallel": 2, "context": 8192})
     assert stopped and host.endswith(":11436")
+
+
+def test_helper_pid_check_works_without_proc(monkeypatch):
+    """macOS has no /proc: the helper server is recognised through ps."""
+    class NoProc:
+        def __init__(self, path):
+            self.path = path
+
+        def read_text(self):
+            raise FileNotFoundError(self.path)
+
+        def exists(self):
+            return False
+    monkeypatch.setattr(accel, "Path", NoProc)
+    seen = []
+
+    def fake_ps(cmd, **kw):
+        seen.append(cmd)
+        return SimpleNamespace(stdout="/opt/homebrew/bin/ollama\n" if cmd[2] == "42" else "zsh\n")
+    monkeypatch.setattr(accel.subprocess, "run", fake_ps)
+    assert accel._pid_is_ollama(42) is True
+    assert accel._pid_is_ollama(43) is False
+    assert seen[0] == ["ps", "-p", "42", "-o", "comm="]

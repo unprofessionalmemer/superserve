@@ -315,3 +315,35 @@ def test_rename_is_parsed():
     for word in ("rename", "mv"):
         args = cli.build_parser().parse_args(["models", word, "a:1b", "b"])
         assert args.func is cli.cmd_models_rename and (args.old, args.new) == ("a:1b", "b")
+
+
+# -- macOS ------------------------------------------------------------------------------
+def test_ollama_is_found_in_the_mac_app_and_homebrew(monkeypatch, tmp_path):
+    app = tmp_path / "Ollama.app" / "Contents" / "Resources" / "ollama"
+    app.parent.mkdir(parents=True)
+    app.write_text("#!/bin/sh\n")
+    app.chmod(0o755)
+    monkeypatch.setattr(cli, "LOCAL_OLlama_DIR", tmp_path / "none")
+    monkeypatch.setattr(cli, "_which", lambda name: None)
+    monkeypatch.setattr(cli, "OLLAMA_ELSEWHERE", (str(tmp_path / "brew" / "ollama"), str(app)))
+    assert cli._ollama_bin() == str(app)
+    assert cli.cmd_instance_has_ollama()
+
+
+def test_setup_on_a_mac_installs_ollama_with_homebrew(monkeypatch, capsys):
+    ran = []
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "_which", lambda name: "/opt/homebrew/bin/brew" if name == "brew" else None)
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **kw: ran.append(cmd)
+                        or SimpleNamespace(returncode=0))
+    monkeypatch.setattr(cli, "cmd_instance_has_ollama", lambda: True)
+    assert cli.install_ollama_locally() is True
+    assert ran == [["/opt/homebrew/bin/brew", "install", "ollama"]]
+
+
+def test_setup_on_a_mac_without_homebrew_points_at_the_app(monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "_which", lambda name: None)
+    monkeypatch.setattr(cli.os.path, "isfile", lambda p: False)
+    assert cli.install_ollama_locally() is False
+    assert "ollama.com/download" in capsys.readouterr().out

@@ -404,10 +404,22 @@ def _read_state():
 
 
 def _pid_is_ollama(pid):
+    """Is that process Ollama? (/proc on Linux; ps where there's none, e.g. macOS)"""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     try:
         return Path(f"/proc/{pid}/comm").read_text().strip() == "ollama"
+    except FileNotFoundError:
+        if Path("/proc/self").exists():
+            return False  # Linux: no such process
     except OSError:
         return False
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True,
+                             text=True, timeout=5, stdin=subprocess.DEVNULL).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return os.path.basename(out) == "ollama"
 
 
 def helper_status():
