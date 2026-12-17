@@ -1,5 +1,6 @@
 """Basic tests for the SuperServe CLI."""
 import json
+from pathlib import Path
 
 from superserve.cli import DEFAULT_MODEL, PROXY_COMPAT_ENDPOINT
 
@@ -171,3 +172,35 @@ def test_doctor_flags_context_mismatch(monkeypatch):
     Console(file=buf, width=150).print(t)
     out = buf.getvalue()
     assert "4,096 tokens, setting is 49,152" in out and "superserve down" in out
+
+
+# -- the name in the terminal tab ---------------------------------------------------
+def test_the_process_is_called_superserve(tmp_path):
+    """Konsole names a tab after the running program: that was "python"."""
+    import subprocess
+    import sys
+    script = ("from superserve import cli\n"
+              "ok = cli.name_process()\n"
+              "print(ok, open('/proc/self/comm').read().strip())")
+    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                         cwd=str(tmp_path), env={**__import__("os").environ,
+                                                 "PYTHONPATH": str(Path(cli.__file__).resolve().parent.parent)}).stdout
+    if sys.platform.startswith("linux"):
+        assert out.split() == ["True", "superserve"]
+
+
+def test_terminal_title_is_set_and_put_back():
+    import io
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    stream = Tty()
+    with cli.terminal_title("SuperServe · my\x07proj", stream=stream):
+        assert stream.getvalue() == "\x1b[22;0t\x1b]0;SuperServe · myproj\x07"
+    assert stream.getvalue().endswith("\x1b[23;0t")
+    piped = io.StringIO()  # not a terminal: nothing written
+    with cli.terminal_title("x", stream=piped):
+        pass
+    assert piped.getvalue() == ""
