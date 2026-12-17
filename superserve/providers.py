@@ -38,6 +38,9 @@ PROVIDERS = {
     "mistral": ("https://api.mistral.ai/v1", ("MISTRAL_API_KEY",), "Mistral", False),
     "xai": ("https://api.x.ai/v1", ("XAI_API_KEY",), "xAI", True),
     "freegate": ("https://api.firesafety.men/v1", ("FREEGATE_API_KEY",), "FreeGate", None),
+    "huggingface": ("https://router.huggingface.co/v1",
+                    ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_API_KEY"),
+                    "Hugging Face", None),
 }
 
 # FreeGate models that see images (the rest refuse them).
@@ -45,7 +48,12 @@ FREEGATE_VISION = {"qwen38"}
 
 # Providers that only take max_completion_tokens.
 _NEW_TOKEN_LIMIT = {"openai", "freegate"}
-ALIASES = {"google": "gemini", "claude": "anthropic", "grok": "xai"}
+ALIASES = {"google": "gemini", "claude": "anthropic", "grok": "xai", "hf": "huggingface"}
+
+# Public lists of a provider's models, saying what each takes in and (Hugging
+# Face) whether any of its hosts runs tools.
+_CATALOGS = {"openrouter": "https://openrouter.ai/api/v1/models",
+             "huggingface": "https://router.huggingface.co/v1/models"}
 
 # Fields of a message every provider accepts; SuperServe's own (references,
 # ...) are left out.
@@ -376,18 +384,34 @@ def route(url, payload):
 _VISION = {}
 
 
-def _openrouter_sees(name):
-    """OpenRouter lists what each model takes in; cached for the session."""
-    if "models" not in _VISION:
+def _catalog(provider):
+    """{model id: {"vision": bool, "tools": bool or None}} from the provider's
+    public list; cached for the session, {} if it can't be read."""
+    if provider not in _VISION:
+        req = urllib.request.Request(_CATALOGS[provider],
+                                     headers={"User-Agent": f"SuperServe/{__version__}"})
         try:
-            with urllib.request.urlopen("https://openrouter.ai/api/v1/models", timeout=5) as r:
+            with urllib.request.urlopen(req, timeout=5) as r:
                 data = json.loads(r.read().decode()).get("data") or []
-            _VISION["models"] = {m.get("id"): "image" in ((m.get("architecture") or {})
-                                                         .get("input_modalities") or [])
-                                 for m in data}
         except Exception:
-            return False
-    return bool(_VISION["models"].get(name))
+            return {}
+        models = {}
+        for m in data:
+            hosts = m.get("providers")
+            tools = (any(h.get("supports_tools") for h in hosts if isinstance(h, dict))
+                     if isinstance(hosts, list) and hosts else None)
+            models[m.get("id")] = {
+                "vision": "image" in ((m.get("architecture") or {}).get("input_modalities") or []),
+                "tools": tools}
+        _VISION[provider] = models
+    return _VISION[provider]
+
+
+def _base_name(provider, name):
+    """Hugging Face names may pick a host or policy: org/model:together, :fastest."""
+    if provider == "huggingface" and name and ":" in name:
+        return name.split(":", 1)[0]
+    return name
 
 
 def _sees(provider, name=None):
@@ -395,8 +419,10 @@ def _sees(provider, name=None):
     if own is not None:
         return own
     sees = PROVIDERS.get(provider, (None, None, None, False))[3]
-    if sees is None and provider == "openrouter":
-        return _openrouter_sees(name) if name else None
+    if sees is None and provider in _CATALOGS:
+        if not name:
+            return None
+        return bool(_catalog(provider).get(_base_name(provider, name), {}).get("vision"))
     if sees is None and provider == "freegate":
         return name in FREEGATE_VISION if name else None
     return bool(sees)
@@ -408,6 +434,10 @@ def capabilities(model):
     images depends on the provider."""
     provider, name = split(model)
     caps = ["completion", "tools", "thinking"]
+    if provider == "huggingface" and name:
+        known_model = _catalog(provider).get(_base_name(provider, name))
+        if known_model and known_model["tools"] is False:  # no host runs tools for it
+            caps.remove("tools")
     if _sees(provider, name):
         caps.append("vision")
     return caps

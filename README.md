@@ -107,7 +107,8 @@ Server
 
 Models
   superserve models          list downloaded models (size, tool support)
-  superserve models pull X   download a model
+  superserve models pull X   download a model (also hf.co/<user>/<repo>)
+  superserve models search Q find models on Hugging Face to run locally
   superserve models use X    make a model the default (also openai/gpt-5, …)
   superserve models cloud P  list a cloud provider's models
 
@@ -540,6 +541,30 @@ superserve models use qwen2.5-coder:14b      # default for chat and ask
 superserve pi install -m qwen2.5-coder:14b   # and for pi
 ```
 
+### Models from Hugging Face
+
+Ollama can run any GGUF model on [Hugging Face](https://huggingface.co), not
+just the ones in its own library. Search for one, then download it by name:
+
+```bash
+superserve models search qwen coder 7b
+superserve models pull hf.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF
+superserve models use hf.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q6_K
+```
+
+GGUF repositories hold the model in several sizes (quantizations: Q8_0 is
+closest to the original, Q2_K the smallest). Without one in the name, `pull`
+picks the best that fits your graphics card while leaving about 2 GB for the
+context window, and says which it picked. To choose yourself, add it to the
+name: `hf.co/<user>/<repo>:Q4_K_M`. A huggingface.co link works too.
+
+The search shows each model's pick and size for your GPU, and whether its chat
+template supports tools (✓). Chat and ask need tools to edit files and run
+commands. Repositories that only have split files, and models that aren't
+GGUF (safetensors), can't be downloaded this way.
+
+Hugging Face's hosted models are a cloud provider instead: see below.
+
 ### Cloud models
 
 SuperServe runs locally and for free by default, but it can also use a cloud
@@ -565,6 +590,7 @@ In a chat, `/model openai/gpt-5` switches the current conversation.
 | Mistral      | `mistral/…`    | `MISTRAL_API_KEY`                 |
 | xAI          | `xai/…`        | `XAI_API_KEY`                     |
 | FreeGate     | `freegate/…`   | `FREEGATE_API_KEY`                |
+| Hugging Face | `huggingface/…` (or `hf/…`) | `HF_TOKEN`           |
 
 #### FreeGate
 
@@ -583,6 +609,25 @@ local `vision_model` describes references. FreeGate is run by one person,
 forwards requests to other providers (such as Groq) with the operator's own
 credentials, and can read what you send through it. Your code and messages go
 there too, so read its terms and privacy page before using it for private work.
+
+#### Hugging Face (hosted)
+
+Hugging Face's Inference Providers run open models on its partners' servers
+(Together, Fireworks, Groq, …) behind one address, billed to your Hugging Face
+account, with a small free monthly allowance. Make a token with the "Make calls
+to Inference Providers" permission at huggingface.co/settings/tokens:
+
+```bash
+superserve keys set huggingface
+superserve models cloud huggingface              # the models you can use
+superserve -m huggingface/Qwen/Qwen3-Coder-30B-A3B-Instruct
+superserve -m huggingface/Qwen/Qwen3-Coder-30B-A3B-Instruct:fastest
+```
+
+After the model, `:fastest` or `:cheapest` picks a host by speed or price, and
+`:together` (or another host's name) picks that host. SuperServe reads from
+Hugging Face's model list which models see images and which have a host that
+runs tools.
 
 #### Custom providers
 

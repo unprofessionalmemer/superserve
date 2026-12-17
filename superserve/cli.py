@@ -589,10 +589,86 @@ def cmd_models(args):
 
 
 def cmd_models_pull(args):
-    """Download a model (Ollama shows its own progress)."""
+    """Download a model (Ollama shows its own progress). Hugging Face models
+    (hf.co/<user>/<repo>, or a huggingface.co link) without a :quantization
+    get the best one that fits the GPU."""
+    from . import hf
+    name = args.name
+    parsed = hf.parse(name)
+    if parsed:
+        name = _pick_hf_quant(*parsed)
     ensure_server()
-    result = _run(["ollama", "pull", args.name], check=False)
+    result = _run(["ollama", "pull", name], check=False)
+    if result.returncode == 0 and parsed:
+        _ui().console.print(f"[green]✓[/] downloaded as [bold]{name}[/] · "
+                            f"use it with: superserve models use {name}")
     raise SystemExit(result.returncode)
+
+
+def _pick_hf_quant(repo, quant):
+    """The Ollama name to pull for a Hugging Face repo, saying what was picked."""
+    from . import hf
+    ui = _ui()
+    if quant:
+        return hf.ollama_name(repo, quant)
+    try:
+        info = hf.details(repo)
+    except hf.HFError as e:
+        ui.console.print(f"[yellow]couldn't look at {repo} ({e}); downloading "
+                         "Ollama's pick[/]")
+        return hf.ollama_name(repo)
+    if not info["files"]:
+        raise SystemExit(f"{repo} has no GGUF file Ollama can download (SuperServe runs "
+                         "GGUF models). Find one with: superserve models search <words>")
+    vram = hf.vram_bytes()
+    quant, size, fits = hf.choose(info["files"], vram)
+    where = (f"fits your {hf.human_size(vram)} GPU with room for the context window"
+             if fits else "the smallest; it won't fit the GPU, so part runs on the CPU "
+             "(slower)" if fits is False else "a good default (no GPU found)")
+    ui.console.print(f"{repo}: [bold]{quant}[/] ({hf.human_size(size)}), {where}")
+    if info["tools"] is False:
+        ui.console.print("[yellow]its chat template has no tool calls, so it can't edit "
+                         "files or run commands in chat[/]")
+    return hf.ollama_name(repo, quant)
+
+
+def cmd_models_search(args):
+    """Find GGUF models on Hugging Face to run locally."""
+    from rich.table import Table
+    from . import hf
+    ui = _ui()
+    query = " ".join(args.query)
+    try:
+        found = hf.search(query, limit=args.limit)
+    except hf.HFError as e:
+        raise SystemExit(str(e))
+    if not found:
+        ui.console.print(f"No GGUF models on Hugging Face match {query!r}.")
+        return
+    infos = hf.describe_many([m["id"] for m in found])
+    vram = hf.vram_bytes()
+    table = Table(box=None, padding=(0, 2), header_style="dim")
+    table.add_column("model", style="bold", overflow="fold", ratio=1)
+    table.add_column("pick", justify="right", no_wrap=True)
+    table.add_column("size", justify="right", no_wrap=True)
+    table.add_column("tools", justify="center", no_wrap=True)
+    table.add_column("downloads", justify="right", style="dim", no_wrap=True)
+    for m, info in zip(found, infos):
+        pick = hf.choose(info["files"], vram) if info else None
+        if info and not info["files"]:
+            continue  # only split files: Ollama can't pull them
+        tools = {True: "[green]✓[/]", False: "[red]✗[/]", None: "[dim]?[/]"}[
+            info["tools"] if info else None]
+        if pick:
+            quant, size, fits = pick
+            size_text = hf.human_size(size) + (" [yellow](too big)[/]" if fits is False else "")
+        else:
+            quant, size_text = "?", ""
+        table.add_row(f"hf.co/{m['id']}", quant, size_text, tools, f"{m['downloads']:,}")
+    ui.console.print(table)
+    gpu = f"your {hf.human_size(vram)} GPU" if vram else "a typical GPU"
+    ui.console.print(f"[dim]pick: the quantization that fits {gpu} · tools ✓ needed for "
+                     "chat · download with: superserve models pull hf.co/<user>/<repo>[/]")
 
 
 def cmd_models_use(args):
@@ -1144,6 +1220,10 @@ def build_parser():
     mp = msub.add_parser("use", help="make a model the default for chat and ask")
     mp.add_argument("name")
     mp.set_defaults(func=cmd_models_use)
+    mp = msub.add_parser("search", help="find models on Hugging Face to download")
+    mp.add_argument("query", nargs="+")
+    mp.add_argument("--limit", type=int, default=12, help="how many to show (default 12)")
+    mp.set_defaults(func=cmd_models_search)
     mp = msub.add_parser("cloud", help="list a cloud provider's models (needs its key)")
     mp.add_argument("provider", nargs="?")
     mp.set_defaults(func=cmd_models_cloud)

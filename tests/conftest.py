@@ -37,3 +37,11 @@ def no_system_clipboard(monkeypatch):
     """Copying in the full-screen chat must not reach the real clipboard."""
     from superserve import tui
     monkeypatch.setattr(tui, "_system_copy", lambda text: None)
+
+
+@pytest.fixture(autouse=True)
+def no_model_catalogs(monkeypatch):
+    """Providers' public model lists (OpenRouter, Hugging Face) aren't fetched
+    in tests; a test puts in the list it wants."""
+    from superserve import providers
+    monkeypatch.setattr(providers, "_VISION", {"openrouter": {}, "huggingface": {}})
