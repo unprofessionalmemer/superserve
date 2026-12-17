@@ -239,3 +239,81 @@ def test_edit_that_changes_nothing_says_so(tmp_path):
 def test_commands_cannot_wait_for_typed_input():
     ok, out = tools.run_tool("bash", {"command": "read answer; echo \"got:$answer:$CI\""})
     assert out.strip() == "got::1"
+
+
+# -- commands don't get the terminal ---------------------------------------------------
+def test_commands_run_without_the_terminal():
+    """sudo, ssh and friends read passwords from the terminal itself; they
+    must not steal the chat's keys and mouse codes (they'd show up as text)."""
+    from superserve import tools
+    assert tools._bash({"command": "tty"}).startswith("not a tty")
+    out = tools._bash({"command": "python3 -c \"import os; os.open('/dev/tty', os.O_RDONLY)\""})
+    assert "No such device or address" in out or "OSError" in out
+
+
+def test_sudo_asking_for_a_password_gets_a_hint(monkeypatch):
+    from superserve import tools
+    out = tools._bash({"command": "echo 'sudo: a terminal is required to read the password' >&2"})
+    assert "Don't retry with sudo" in out and "run themselves" in out
+
+
+def test_a_timed_out_command_takes_its_children_with_it(tmp_path):
+    import os
+    import time
+    from superserve import tools
+    pid_file = tmp_path / "child.pid"
+    token = tools.LIMITS.set({"timeout": 0.5, "output": 1000})
+    try:
+        out = tools._bash({"command": f"sleep 30 & echo $! > {pid_file}; wait"})
+    finally:
+        tools.LIMITS.reset(token)
+    assert "timed out" in out
+    child = int(pid_file.read_text())
+    time.sleep(0.2)
+    try:
+        os.kill(child, 0)
+        alive = open(f"/proc/{child}/stat").read().split()[2] != "Z"
+    except (ProcessLookupError, FileNotFoundError):
+        alive = False
+    assert not alive
+
+
+def test_sudo_never_asks_for_a_password(tmp_path, monkeypatch):
+    """Without -n, sudo tries the password through PAM even with no terminal,
+    and three tries lock the account (pam_faillock). Commands get one with -n."""
+    from superserve import tools
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "sudo").write_text('#!/bin/sh\necho "real sudo got: $*"\n')
+    (fake / "sudo").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:/usr/bin:/bin")
+    monkeypatch.setitem(tools._shims, "dir", None)
+    out = tools._bash({"command": "sudo pacman -S calibre"})
+    assert out.strip() == "real sudo got: -n pacman -S calibre"
+    assert "real sudo got: -n -v" in tools._bash({"command": "sudo -v"})
+
+
+def test_su_is_never_run(tmp_path, monkeypatch):
+    from superserve import tools
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "su").write_text('#!/bin/sh\necho "REAL SU RAN"\n')
+    (fake / "su").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}:/usr/bin:/bin")
+    monkeypatch.setitem(tools._shims, "dir", None)
+    for command in ("su -c 'pacman -S calibre'", "echo hi && su root -c id", "su"):
+        out = tools._bash({"command": command})
+        assert "REAL SU RAN" not in out
+        assert "doesn't run su" in out and "Don't retry with sudo" in out
+
+
+def test_full_paths_to_su_sudo_and_doas_are_refused(tmp_path):
+    from superserve import tools
+    for command in ("/usr/bin/su -c id", "/bin/su", "echo x; /usr/bin/sudo pacman -S x",
+                    "/usr/local/bin/doas ls", "(/usr/bin/sudo -v)"):
+        out = tools._bash({"command": command})
+        assert out.startswith("Error: not run:"), command
+    # names that only look similar still run
+    for command in ("echo /usr/bin/sudoku", "ls /usr/bin/subl 2>/dev/null; echo ok",
+                    "echo summary"):
+        assert not tools._bash({"command": command}).startswith("Error: not run:"), command

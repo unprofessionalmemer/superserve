@@ -5,10 +5,15 @@ files, and list a directory. They are simple and safe-ish for a local tool;
 use judgement about what you run.
 """
 
+import atexit
 import contextvars
 import os
 import re
+import shlex
+import shutil
+import signal
 import subprocess
+import tempfile
 from pathlib import Path
 
 # Fail-safe limits, consistent with a defensive local agent.
@@ -466,25 +471,105 @@ def run_tool(name, arguments):
         return False, f"Tool '{name}' error: {e}"
 
 
+# Commands run in their own session, without the terminal: a program that
+# asks on the terminal itself (sudo's password, ssh, git credentials) would
+# otherwise read the user's keys and mouse codes away from SuperServe, and the
+# full-screen chat would get the leftovers as text. Now it fails at once.
+SUDO_HINT = ("SuperServe can't type the user's password, so sudo only works for commands "
+             "that need none. Don't retry with sudo: tell the user the exact command to "
+             "run themselves.")
+NO_TERMINAL_HINTS = (
+    ("sudo: a password is required", SUDO_HINT),
+    ("SuperServe doesn't run su", SUDO_HINT),
+    ("a terminal is required", SUDO_HINT),
+    ("doas: Authentication failed", SUDO_HINT),
+    ("doas: a password is required", SUDO_HINT),
+    ("terminal prompts disabled", "git can't ask for credentials here. Tell the user to "
+     "set up an SSH key or credential helper, or to run the command themselves."),
+)
+
+
+# Commands get sudo and doas that never ask (-n): without a terminal they
+# would still try the user's password through PAM, and every try counts as a
+# failed login (pam_faillock locks the account after 3). With -n they stop
+# before asking; rules that need no password still work.
+_shims = {"dir": None}
+
+
+def _shim_dir():
+    d = _shims["dir"]
+    if d and os.path.isdir(d):
+        return d
+    d = tempfile.mkdtemp(prefix="superserve-shims-")
+    for name in ("sudo", "doas"):
+        real = shutil.which(name)
+        if real:
+            _write_shim(d, name, f'exec {shlex.quote(real)} -n "$@"')
+    # su has no way to not ask, and its tries count towards a lockout too.
+    _write_shim(d, "su", 'echo "su: SuperServe doesn\'t run su (it would ask for a password)" >&2\n'
+                         "exit 1")
+    _shims["dir"] = d
+    atexit.register(shutil.rmtree, d, True)
+    return d
+
+
+def _write_shim(d, name, body):
+    path = os.path.join(d, name)
+    with open(path, "w") as f:
+        f.write(f"#!/bin/sh\n{body}\n")
+    os.chmod(path, 0o755)
+
+
+# The same programs by full path would get past the shims.
+_FULL_PATH_LOGIN = re.compile(r"(?:^|[\s;&|(`$])(?:/usr)?(?:/local)?/s?bin/(su|sudo|doas)(?=$|[\s;&|)`])")
+
+
+def _kill_group(proc):
+    """Stop a command and everything it started."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.kill()
+
+
 def _bash(args):
     command = args.get("command", "")
     if not command.strip():
         return "Error: empty command."
+    blocked = _FULL_PATH_LOGIN.search(command)
+    if blocked:
+        return (f"Error: not run: {blocked.group(1)} by its full path could ask for the "
+                f"user's password. Use plain sudo (it works when no password is needed), "
+                f"or tell the user the exact command to run themselves.")
     timeout, max_output = command_limits()
+    env = {**os.environ, "PYTHONUNBUFFERED": "1",
+           # No one can answer prompts: CI=1 makes npm, ng, create-* etc. use
+           # defaults, and git fails instead of asking for a password.
+           "CI": "1", "GIT_TERMINAL_PROMPT": "0",
+           "PATH": _shim_dir() + os.pathsep + os.environ.get("PATH", "")}
     try:
-        proc = subprocess.run(
-            command, shell=True, capture_output=True, text=True,
-            timeout=timeout, cwd=os.getcwd(), stdin=subprocess.DEVNULL,
-            # No one can answer prompts: CI=1 makes npm, ng, create-* etc. use defaults.
-            env={**os.environ, "PYTHONUNBUFFERED": "1", "CI": "1"},
-        )
-    except FileNotFoundError as e:
+        proc = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                                cwd=os.getcwd(), env=env, start_new_session=True)
+    except (FileNotFoundError, NotADirectoryError) as e:
         return f"Error: {e}"
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        proc.communicate()
         return f"Error: command timed out after {timeout}s."
-    out = (proc.stdout or "") + (proc.stderr or "")
+    except BaseException:  # Ctrl+C, or the chat closing: don't leave it running
+        _kill_group(proc)
+        proc.wait()
+        raise
+    out = (stdout or "") + (stderr or "")
     if len(out) > max_output:
         out = out[:max_output] + f"\n... (output truncated, {len(out) - max_output} chars omitted)"
+    for sign, hint in NO_TERMINAL_HINTS:
+        if sign in out:
+            out += f"\n({hint})"
+            break
     return out or f"(exit code {proc.returncode})"
 
 

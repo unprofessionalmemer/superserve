@@ -432,19 +432,18 @@ def test_lifted_limits_are_kept_when_the_chat_is_resumed(isolated_dirs):
     assert again.unlimited
 
 
-def test_commands_follow_the_turns_limits(monkeypatch):
+def test_commands_follow_the_turns_limits():
+    import sys
     from superserve import tools
-    seen = {}
-
-    def fake_run(command, **kw):
-        seen["timeout"] = kw["timeout"]
-        return mock.Mock(stdout="x" * 50_000, stderr="", returncode=0)
-    monkeypatch.setattr(tools.subprocess, "run", fake_run)
-    normal = tools._bash({"command": "big"})
-    assert seen["timeout"] == tools.TIMEOUT_SECONDS and "truncated" in normal
+    big = f"{sys.executable} -c \"print('x' * 50000, end='')\""
+    assert "truncated" in tools._bash({"command": big})
     token = tools.LIMITS.set({"timeout": None, "output": 72_000})
     try:
-        lifted = tools._bash({"command": "big"})
+        assert tools._bash({"command": big}) == "x" * 50_000
     finally:
         tools.LIMITS.reset(token)
-    assert seen["timeout"] is None and lifted == "x" * 50_000
+    token = tools.LIMITS.set({"timeout": 0.5, "output": 1000})
+    try:
+        assert "timed out after 0.5s" in tools._bash({"command": "sleep 5"})
+    finally:
+        tools.LIMITS.reset(token)

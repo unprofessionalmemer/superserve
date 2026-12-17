@@ -286,6 +286,18 @@ Pressing Enter means no. `a` allows everything for the rest of the chat, and
 `/auto` turns asking off and on. `-y/--yes` (or `superserve config set
 auto_approve true`) skips the questions entirely. `read` and `ls` never ask.
 
+#### Commands and passwords
+
+Commands the agent runs get no terminal, so nothing can read your keys
+behind the chat's back. Programs that ask for a password on the terminal
+(`sudo`, `ssh`, `git` credentials) fail at once instead of waiting.
+`sudo` and `doas` run with `-n`, so they never try a password: sudo rules
+that need none still work, and failed tries can't count towards
+pam_faillock locking your account. `su` can't be told not to ask, so it
+isn't run at all, and `su`, `sudo` or `doas` called by full path (like
+`/usr/bin/su`) are refused. When a command needs your password, the agent
+tells you the command to run yourself.
+
 #### Tool limits
 
 So that a confused model can't loop forever, one message gets at most 12 tool
