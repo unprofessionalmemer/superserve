@@ -26,6 +26,19 @@ VERBS = (
     "Scheming", "Tuning", "Polishing", "Juggling", "Spelunking", "Assembling",
     "Calibrating", "Musing", "Crunching", "Weaving", "Doodling", "Sifting",
     "Hammering", "Kneading", "Simmering", "Plotting", "Unraveling", "Rewiring",
+    # the goofy ones
+    "Sploinkering", "Bamboozling", "Flibbertigibbeting", "Discombobulating",
+    "Shenaniganing", "Kerfuffling", "Lollygagging", "Hornswoggling", "Skedaddling",
+    "Gallivanting", "Canoodling", "Befuddling", "Bumbling", "Wibbling", "Wobbling",
+    "Bloviating", "Dillydallying", "Shmoozing", "Boondoggling", "Frolicking",
+    "Gobbledygooking", "Snorkeling", "Yodeling", "Moseying", "Galumphing",
+    "Flummoxing", "Hullabalooing", "Tomfoolering", "Snickerdoodling", "Zhuzhing",
+    "Bonking", "Honking", "Squonking", "Blorbing", "Schlepping", "Kerplunking",
+    "Razzle-dazzling", "Jiggery-pokering", "Hootenannying", "Noggin-scratching",
+    "Beep-booping", "Wiggling", "Yeeting", "Vibing", "Goblin-moding",
+    "Herding cats", "Consulting the rubber duck", "Reticulating splines",
+    "Summoning the gremlins", "Shaking the magic 8-ball", "Microwaving a burrito",
+    "Feeding the hamsters", "Untangling spaghetti",
 )
 
 
