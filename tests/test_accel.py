@@ -420,7 +420,7 @@ def test_helper_server_restarts_when_the_profile_changes(monkeypatch, tmp_path):
     accel.ensure_helper_server(accel.profile("accelerated"))
     env = started[0]
     assert env["OLLAMA_NUM_PARALLEL"] == "2" and env["OLLAMA_CONTEXT_LENGTH"] == "8192"
-    assert env["OLLAMA_HOST"] == "127.0.0.1:11435"
+    assert env["OLLAMA_HOST"] == "127.0.0.1:11436"
     accel.ensure_helper_server(accel.profile("accelerated"))   # same settings: reused
     assert len(started) == 1 and not stopped
     accel.ensure_helper_server(accel.profile("turbo"))
@@ -620,3 +620,15 @@ def test_docstring_json_is_repaired():
 def test_helper_replies_are_capped():
     assert chat._make_request("m", [], True, max_tokens=99)["max_tokens"] == 99
     assert "max_tokens" not in chat._make_request("m", [], True)
+
+
+def test_a_helper_server_on_an_old_port_is_stopped_first(monkeypatch):
+    """Helpers moved from 11435 (the pi proxy's port) to 11436."""
+    assert accel.HELPER_PORT == 11436
+    accel._state_path().parent.mkdir(parents=True, exist_ok=True)
+    accel._state_path().write_text(json.dumps({"pid": 4242, "parallel": 2, "context": 8192}))
+    stopped = []
+    monkeypatch.setattr(accel, "stop_helper_server", lambda: stopped.append(1) or True)
+    monkeypatch.setattr(accel, "server_up", lambda host: True)
+    host = accel.ensure_helper_server({"parallel": 2, "context": 8192})
+    assert stopped and host.endswith(":11436")

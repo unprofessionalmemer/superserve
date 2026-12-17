@@ -397,8 +397,12 @@ def cmd_up(args):
 
 
 def cmd_down(args):
-    """Stop both the proxy and the model server."""
+    """Stop the proxy, the model server and accelerated generation's helper
+    server, if SuperServe started one."""
+    from . import accel
     cmd_stop_proxy(args)
+    if accel.stop_helper_server():
+        _ui().console.print("[green]✓[/] helper server stopped")
     cmd_stop(args)
 
 

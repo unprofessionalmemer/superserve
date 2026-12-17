@@ -348,7 +348,8 @@ def expand_task(template, inp, previous, outputs):
 # The helper server and model swapping
 # ---------------------------------------------------------------------------
 
-HELPER_PORT = 11435
+# The pi proxy has 11435 and the main Ollama 11434.
+HELPER_PORT = 11436
 
 
 def helper_host():
@@ -443,6 +444,10 @@ def ensure_helper_server(prof):
     host = helper_host()
     want = {"parallel": prof["parallel"], "context": prof["context"]}
     state = _read_state()
+    if state and state.get("port") != HELPER_PORT:
+        # One started on an older port (before 11436): it'd hold on to memory.
+        stop_helper_server()
+        state = None
     if server_up(host):
         if not state:
             return host  # something else serves this port; use it as it is
@@ -464,7 +469,7 @@ def ensure_helper_server(prof):
     with open(log, "ab") as fh:
         proc = subprocess.Popen([cli._ollama_bin(), "serve"], stdout=fh, stderr=fh,
                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
-    _state_path().write_text(json.dumps({"pid": proc.pid, **want}))
+    _state_path().write_text(json.dumps({"pid": proc.pid, "port": HELPER_PORT, **want}))
     for _ in range(120):
         if server_up(host):
             return host

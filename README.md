@@ -100,6 +100,7 @@ Chat
 
 Server
   superserve up / down       start / stop the model server and the pi proxy
+                             (down also stops the helper server)
   superserve status          what is running and installed
   superserve doctor          check the whole setup and suggest fixes
   superserve update          update SuperServe (--check: only see if there's one)
@@ -391,7 +392,7 @@ A project can keep helpers in `.superserve/agents/`. Those load only after
 **How it fits on one GPU, and what it costs.** The main model and the helper
 model don't fit in an 8 GB GPU together. So while helpers work, SuperServe
 unloads the main model and runs the helper model on a second Ollama server
-(port 11435) that answers several requests at once. When the helpers finish,
+(port 11436) that answers several requests at once. When the helpers finish,
 the helper model is unloaded and the main model loads again. Measured with
 mimo-v2.6 on an RTX 5060 laptop (8 GB):
 
@@ -445,7 +446,8 @@ Results can still be wrong in ways the checks can't see, such as a
 docstring that was never added. So each result lists the files a helper
 changed and asks the main model to read them, and the approval dialog shows
 every edit before it happens. `superserve status` shows the profile, helper model and
-helper server, and `superserve down` stops both servers.
+helper server, and `superserve down` stops the helper server along with the
+others.
 
 ## Where Ollama lives
 
