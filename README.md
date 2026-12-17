@@ -178,14 +178,20 @@ earlier messages · **Esc** stop the reply · **Ctrl+C** copy the selected text
 **Ctrl+R** add a reference (an image from the clipboard) · **Ctrl+L** new chat
 · **Ctrl+Q** quit.
 
-**Right-click** anything in the chat for a menu:
+**Select text, then right-click it** for a menu that works on what you
+selected. Select by dragging over the text with the left button; it can span
+lines and messages. Then hold the right button, drag onto an option and let go
+to pick it (let go anywhere else to close the menu), or right-click quickly and
+the menu stays open for a normal click. With nothing selected, a right-click
+only says to select something first.
 
-- **On a reply** (or one of its code blocks): **Reply** quotes that part in
-  your next message (shown above the input; click the line to cancel),
-  **Copy** copies it (just the code, for a code block), and **Elaborate** asks
-  the model to go into more depth on it straight away.
-- **On anything else** (your messages, notes, tool lines): **Copy**.
-- **With text selected** (drag over it), the menu works on the selection.
+- **Text from a reply** (code included): **Reply** quotes it in your next
+  message (shown above the input; click that line to cancel), **Copy** copies
+  it, and **Elaborate** asks the model to go into more depth on it straight
+  away.
+- **Text from anything else** (your messages, notes, tool lines): **Copy**.
+
+Line numbers in code blocks are never part of what's copied or quoted.
 
 In `/sessions`, click an id to copy it, then paste it after `/resume`.
 

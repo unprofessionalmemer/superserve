@@ -452,9 +452,37 @@ def test_ctrl_r_with_nothing_on_the_clipboard_says_so():
     _run([], t)
 
 
-# -- right-click menu, replies, copying ------------------------------------------------
+# -- selecting text, right-click menu, replies, copying ----------------------------------
+def _mouse(app, cls, x, y, button=1):
+    """A mouse event as the terminal sends it: to the app, with no widget
+    attached (pilot.mouse_down would skip that step and hide bugs)."""
+    app.post_message(cls(None, x, y, 0, 0, button, False, False, False,
+                         screen_x=x, screen_y=y))
+
+
+async def _select(pilot, widget, start, end, line=0):
+    """Drag over a widget's text with the left button, from column `start`
+    to `end` of one of its lines."""
+    from textual import events
+    app, r = pilot.app, widget.region
+    y = r.y + line
+    _mouse(app, events.MouseDown, r.x + start, y)
+    await pilot.pause(0.1)
+    _mouse(app, events.MouseMove, r.x + (start + end) // 2, y)
+    await pilot.pause(0.05)
+    _mouse(app, events.MouseMove, r.x + end - 1, y)  # the end column is included
+    await pilot.pause(0.05)
+    _mouse(app, events.MouseUp, r.x + end - 1, y)
+    await pilot.pause(0.2)
+    return app.screen.get_selected_text()
+
+
 async def _right_click(pilot, widget):
-    await pilot.mouse_down(widget, offset=(2, 0), button=3)
+    from textual import events
+    x, y = widget.region.x + 2, widget.region.y
+    _mouse(pilot.app, events.MouseDown, x, y, 3)
+    await pilot.pause(0.2)
+    _mouse(pilot.app, events.MouseUp, x, y, 3)
     await pilot.pause(0.2)
 
 
@@ -469,37 +497,51 @@ async def _pick(pilot, app, label):
     return labels
 
 
-def test_right_click_a_reply_copies_it():
+async def _answered(pilot, app, text="hello"):
+    await _send(pilot, app, text)
+    await _until(pilot, lambda: not app.running)
+    await pilot.pause(0.3)
+    return app.query(Markdown).last()
+
+
+def test_right_click_without_a_selection_only_says_to_select():
     async def t(pilot, app):
-        await _send(pilot, app, "hello")
-        await _until(pilot, lambda: not app.running)
-        await pilot.pause(0.2)
+        md = await _answered(pilot, app)
+        notes = []
+        app.notify = lambda text, **kw: notes.append(text)
+        await _right_click(pilot, md)
+        assert not isinstance(app.screen, tui.ContextMenu)
+        assert notes and "Select some text first" in notes[0]
+    _run([_text_reply("Hi there, this is the reply.")], t)
+
+
+def test_selected_reply_text_can_be_copied():
+    async def t(pilot, app):
+        md = await _answered(pilot, app)
+        assert await _select(pilot, md, 0, 8) == "Hi there"
         copied = []
         app.copy_to_clipboard = copied.append
-        await _right_click(pilot, app.query(Markdown).last())
+        await _right_click(pilot, md)
         labels = await _pick(pilot, app, "Copy")
         assert labels == ["Reply", "Copy", "Elaborate"]
-        assert copied == ["Hi there, this is the reply."]
-        assert not isinstance(app.screen, tui.ContextMenu)
+        assert copied == ["Hi there"]
+        assert not app.screen.get_selected_text()  # done with the selection
     _run([_text_reply("Hi there, ", "this is the reply.")], t)
 
 
-def test_reply_quotes_the_part_in_the_next_message():
-
+def test_reply_quotes_the_selection_in_the_next_message():
     async def t(pilot, app):
-        await _send(pilot, app, "hello")
-        await _until(pilot, lambda: not app.running)
-        await pilot.pause(0.2)
-        await _right_click(pilot, app.query(Markdown).last())
+        md = await _answered(pilot, app)
+        assert await _select(pilot, md, 0, 11) == "First point"
+        await _right_click(pilot, md)
         await _pick(pilot, app, "Reply")
-        assert "replying to: First point." in _plain(app.query_one("#replying", Static))
+        assert "replying to: First point" in _plain(app.query_one("#replying", Static))
         await _send(pilot, app, "why?")
         await _until(pilot, lambda: not app.running and len(app.session.history) >= 4)
         user = [m for m in app.session.history if m["role"] == "user"][-1]
-        assert user["content"] == "> First point.\n\nwhy?"
+        assert user["content"] == "> First point\n\nwhy?"
         assert app.replying_to is None
-        assert "First point." in _plain(app.query(tui.UserMessage).last())
-    _run([_text_reply("First point."), _text_reply("Because.")], t)
+    _run([_text_reply("First point. Second point."), _text_reply("Because.")], t)
 
 
 def test_clicking_the_reply_line_cancels_it():
@@ -513,62 +555,109 @@ def test_clicking_the_reply_line_cancels_it():
     _run([], t)
 
 
-def test_elaborate_asks_about_that_part_straight_away():
+def test_elaborate_asks_about_the_selection_straight_away():
     async def t(pilot, app):
-        await _send(pilot, app, "hello")
-        await _until(pilot, lambda: not app.running)
-        await pilot.pause(0.2)
-        await _right_click(pilot, app.query(Markdown).last())
+        md = await _answered(pilot, app)
+        await _select(pilot, md, 0, 5)
+        await _right_click(pilot, md)
         await _pick(pilot, app, "Elaborate")
         await _until(pilot, lambda: not app.running and len(app.session.history) >= 4)
         user = [m for m in app.session.history if m["role"] == "user"][-1]
         assert user["content"].startswith("Elaborate on this part of your reply")
-        assert user["content"].endswith("> Short answer.")
+        assert user["content"].endswith("> Short")
     _run([_text_reply("Short answer."), _text_reply("Longer answer.")], t)
 
 
-def test_right_click_a_code_block_copies_just_the_code():
+def test_selected_code_counts_as_the_models():
     async def t(pilot, app):
-        await _send(pilot, app, "how?")
-        await _until(pilot, lambda: not app.running)
-        await pilot.pause(0.3)
-        copied = []
-        app.copy_to_clipboard = copied.append
-        await _right_click(pilot, app.query_one(tui.CodeBlock))
-        await _pick(pilot, app, "Copy")
-        assert copied == ["ls -la\n"]
+        await _answered(pilot, app, "how?")
+        block = app.query_one(tui.CodeBlock)
+        assert await _select(pilot, block, 1, 7, line=1) == "ls -la"
+        await _right_click(pilot, block)
+        assert (await _pick(pilot, app, "Copy")) == ["Reply", "Copy", "Elaborate"]
     _run([_text_reply("Run:\n```bash\nls -la\n```")], t)
 
 
 def test_your_own_message_only_offers_copy():
     async def t(pilot, app):
-        await _send(pilot, app, "my question")
-        await _until(pilot, lambda: not app.running)
-        await pilot.pause(0.2)
+        await _answered(pilot, app, "my question")
+        user = app.query(tui.UserMessage).last()
+        assert await _select(pilot, user, 2, 4) == "my"
         copied = []
         app.copy_to_clipboard = copied.append
-        await _right_click(pilot, app.query(tui.UserMessage).last())
-        labels = await _pick(pilot, app, "Copy")
-        assert labels == ["Copy"] and copied == ["my question"]
+        await _right_click(pilot, user)
+        assert (await _pick(pilot, app, "Copy")) == ["Copy"] and copied == ["my"]
     _run([_text_reply("ok")], t)
 
 
-def test_escape_closes_the_menu():
+def test_escape_closes_the_menu_and_keeps_the_selection():
     async def t(pilot, app):
-        await _send(pilot, app, "hi")
-        await _until(pilot, lambda: not app.running)
-        await pilot.pause(0.2)
-        await _right_click(pilot, app.query(Markdown).last())
+        md = await _answered(pilot, app)
+        await _select(pilot, md, 0, 5)
+        await _right_click(pilot, md)
         assert isinstance(app.screen, tui.ContextMenu)
         await pilot.press("escape")
         await pilot.pause(0.1)
         assert not isinstance(app.screen, tui.ContextMenu)
-    _run([_text_reply("hello")], t)
+        assert app.screen.get_selected_text() == "hello"
+    _run([_text_reply("hello there")], t)
+
+
+def test_hold_right_click_drag_onto_an_option_and_let_go():
+    from textual import events
+
+    async def t(pilot, app):
+        md = await _answered(pilot, app)
+        await _select(pilot, md, 0, 2)
+        copied = []
+        app.copy_to_clipboard = copied.append
+        x, y = md.region.x + 2, md.region.y
+        _mouse(app, events.MouseDown, x, y, 3)
+        await pilot.pause(0.3)
+        menu = app.screen
+        assert isinstance(menu, tui.ContextMenu)
+        area = menu.query_one("OptionList").content_region
+        target = (area.x + 1, area.y + 1)          # the second option: Copy
+        _mouse(app, events.MouseMove, x + 1, y + 1, 3)
+        _mouse(app, events.MouseMove, *target, 3)
+        await pilot.pause(0.2)
+        assert menu.query_one("OptionList").highlighted == 1
+        _mouse(app, events.MouseUp, *target, 3)
+        await pilot.pause(0.3)
+        assert copied == ["Hi"]
+        assert not isinstance(app.screen, tui.ContextMenu)
+    _run([_text_reply("Hi there.")], t)
+
+
+def test_letting_go_away_from_the_menu_after_a_drag_closes_it():
+    from textual import events
+
+    async def t(pilot, app):
+        md = await _answered(pilot, app)
+        await _select(pilot, md, 0, 2)
+        copied = []
+        app.copy_to_clipboard = copied.append
+        x, y = md.region.x + 2, md.region.y
+        _mouse(app, events.MouseDown, x, y, 3)
+        await pilot.pause(0.3)
+        assert isinstance(app.screen, tui.ContextMenu)
+        _mouse(app, events.MouseMove, 60, 2, 3)
+        _mouse(app, events.MouseUp, 60, 2, 3)
+        await pilot.pause(0.3)
+        assert not isinstance(app.screen, tui.ContextMenu) and copied == []
+    _run([_text_reply("Hi there.")], t)
+
+
+def test_a_quick_right_click_leaves_the_menu_open():
+    async def t(pilot, app):
+        md = await _answered(pilot, app)
+        await _select(pilot, md, 0, 2)
+        await _right_click(pilot, md)  # press and release
+        assert isinstance(app.screen, tui.ContextMenu)
+    _run([_text_reply("Hi there.")], t)
 
 
 def test_session_ids_in_slash_sessions_copy_when_clicked():
-    from superserve import config
-
     async def t(pilot, app):
         app.session.history.append({"role": "user", "content": "first chat"})
         app.session.save()
@@ -585,7 +674,6 @@ def test_session_ids_in_slash_sessions_copy_when_clicked():
         await pilot.pause(0.2)
         assert copied == [sid]
         assert "click an id to copy it" in _texts(app)
-    assert config  # sessions are kept in the test's own folder
     _run([], t)
 
 
@@ -598,3 +686,29 @@ def test_ctrl_c_copies_selected_input_text_and_otherwise_stops():
         await pilot.press("ctrl+c")
         assert copied == ["some words"]
     _run([], t)
+
+
+def test_ctrl_c_copies_text_selected_in_the_chat():
+    async def t(pilot, app):
+        md = await _answered(pilot, app)
+        await _select(pilot, md, 0, 5)
+        copied = []
+        app.copy_to_clipboard = copied.append
+        await pilot.press("ctrl+c")
+        assert copied == ["hello"]
+    _run([_text_reply("hello there")], t)
+
+
+def test_selecting_in_a_long_code_block_leaves_out_the_line_numbers():
+    code = "".join(f"x{i} = {i}\n" for i in range(1, 13))
+
+    async def t(pilot, app):
+        await _answered(pilot, app, "show me")
+        block = app.query_one(tui.CodeBlock)
+        block.expanded = True
+        block.draw()
+        await pilot.pause(0.2)
+        gutter = len("12") + 2  # "10  x10 = 10"
+        got = await _select(pilot, block, 1 + gutter, 1 + gutter + 6, line=10)  # "x10 = "
+        assert got == "x10 = ", got
+    _run([_text_reply("Here:\n```python\n" + code + "```")], t)

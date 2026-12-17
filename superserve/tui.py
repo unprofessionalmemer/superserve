@@ -46,7 +46,9 @@ KEYS_HELP = (
     ("↑ / ↓", "earlier messages (at the top / bottom line)"),
     ("Esc", "stop the current reply"),
     ("Ctrl+C", "copy the selected text (or stop the reply if nothing is selected)"),
-    ("Right-click", "a reply: reply to it, copy it or ask to elaborate; anything else: copy"),
+    ("Select + right-click", "select text (drag over it), then right-click it: reply to "
+                             "it, copy it, or ask the model to elaborate on it"),
+    ("  hold & drag", "hold the right button, drag onto an option and let go to pick it"),
     ("Ctrl+B", "show / hide the side panel"),
     ("Ctrl+T", "toggle auto-approve"),
     ("Ctrl+L", "new conversation"),
@@ -187,19 +189,6 @@ def quote(text, limit=1500):
     return "\n".join("> " + line if line.strip() else ">" for line in text.splitlines())
 
 
-def _plain(renderable, width=100):
-    """What a rich renderable reads as, as plain text."""
-    if isinstance(renderable, Text):
-        return renderable.plain
-    if isinstance(renderable, str):
-        return renderable
-    from rich.console import Console
-    console = Console(width=max(width, 20), record=True, file=open(os.devnull, "w"),
-                      color_system=None)
-    console.print(renderable)
-    return "\n".join(line.rstrip() for line in console.export_text().splitlines()).strip()
-
-
 class UserMessage(Static):
     def __init__(self, text, refs=()):
         from . import references
@@ -231,7 +220,6 @@ class Note(Static):
     def __init__(self, renderable, kind="info"):
         if isinstance(renderable, str):
             renderable = Text.from_markup(renderable)
-        self.renderable_ = renderable
         super().__init__(renderable, classes=f"note {kind}")
 
 
@@ -342,11 +330,26 @@ class CodeBlock(Static):
         self.expanded = self.lines <= self.OPEN_UP_TO
         self.draw()
 
-    def _syntax(self, code):
+    def _code_text(self, code, first=1):
+        """Highlighted code as one Text, with line numbers for long blocks.
+        (One Text, not a rich Syntax, so text can be selected in it.)"""
         from rich.syntax import Syntax
-        return Syntax(code.rstrip("\n") or " ", self.lang or "text", theme="monokai",
-                      background_color="default", word_wrap=True,
-                      line_numbers=self.lines > self.OPEN_UP_TO)
+        code = code.rstrip("\n") or " "
+        lines = Syntax(code, self.lang or "text", theme="monokai",
+                       background_color="default").highlight(code).split("\n")
+        numbered = self.lines > self.OPEN_UP_TO
+        width = len(str(self.lines))
+        out = Text()
+        for i, line in enumerate(lines):
+            if i:
+                out.append("\n")
+            if numbered:
+                out.append(f"{first + i:>{width}}  ", style="dim")
+            out.append_text(_no_background(line))
+        return out
+
+    def _gutter(self):
+        return len(str(self.lines)) + 2 if self.lines > self.OPEN_UP_TO else 0
 
     def draw(self):
         n = self.lines
@@ -355,9 +358,12 @@ class CodeBlock(Static):
             head.append("▾ " if self.code else "▸ ", style="cyan")
             head.append(self.lang or "code", style="bold cyan")
             head.append(f" · writing… {n} line{'s' * (n != 1)}", style="dim")
-            tail = "\n".join(self.code.rstrip("\n").splitlines()[-self.TAIL:])
+            shown = self.code.rstrip("\n").splitlines()[-self.TAIL:]
             self._copy_at = None
-            self.update(Group(head, self._syntax(tail)) if tail.strip() else head)
+            if "".join(shown).strip():
+                head.append("\n").append_text(
+                    self._code_text("\n".join(shown), first=max(n - len(shown) + 1, 1)))
+            self.update(head)
             return
         head.append("▾ " if self.expanded else "▸ ", style="cyan")
         head.append(self.lang or "code", style="bold cyan")
@@ -367,17 +373,51 @@ class CodeBlock(Static):
         head.append("   ")
         self._copy_at = head.cell_len
         head.append(self.COPY, style="cyan")
-        self.update(Group(head, self._syntax(self.code)) if self.expanded else head)
+        if self.expanded:
+            head.append("\n").append_text(self._code_text(self.code))
+        self.update(head)
+
+    def get_selection(self, selection):
+        """The selected text as code: without the header line (unless only it
+        is selected) and without line numbers."""
+        text = str(self.visual) if self.visual is not None else ""
+        start_line, start_col = selection.start.transpose if selection.start else (0, 0)
+        out = selection.extract(text).split("\n")
+        if start_line == 0 and len(out) > 1:
+            out, start_line, start_col = out[1:], 1, 0  # leave the header out
+        gutter = self._gutter()
+        if gutter and start_line >= 1:
+            out = [line[max(gutter - (start_col if i == 0 else 0), 0):]
+                   for i, line in enumerate(out)]
+        return "\n".join(out), "\n"
 
     def on_click(self, event):
-        if not self.done:
-            return
+        if not self.done or self.text_selection is not None:
+            return  # still being written, or the click ended a text selection
         if event.y == 0 and self._copy_at is not None and event.x >= self._copy_at:
             copy_text(self.app, self.code.rstrip("\n") + "\n")
             self.app.notify("Code copied", timeout=2)
             return
         self.expanded = not self.expanded
         self.draw()
+
+
+def _no_background(text):
+    """Highlighted text without the colour theme's background behind each
+    token, so it sits on the block's own background."""
+    from rich.style import Style
+    from rich.text import Span
+    spans = []
+    for span in text.spans:
+        style = span.style if isinstance(span.style, Style) else Style.parse(str(span.style))
+        if style.bgcolor is not None:
+            style = Style(color=style.color, bold=style.bold, italic=style.italic,
+                          underline=style.underline, dim=style.dim)
+        spans.append(Span(span.start, span.end, style))
+    text.spans = spans
+    if isinstance(text.style, Style) and text.style.bgcolor is not None:
+        text.style = Style(color=text.style.color)
+    return text
 
 
 _FENCE = ("```", "~~~")
@@ -498,8 +538,10 @@ class ChatInput(TextArea):
 
 
 class ContextMenu(ModalScreen):
-    """The right-click menu: a short list at the mouse. A pick, Esc or a click
-    anywhere else closes it."""
+    """The right-click menu: a short list at the mouse. Hold the right button
+    and drag onto an option, then let go to pick it (letting go anywhere else
+    closes the menu). After a quick right-click it stays open: then a click
+    picks, and Esc or a click anywhere else closes it."""
 
     DEFAULT_CSS = """
     ContextMenu { background: transparent; }
@@ -513,6 +555,8 @@ class ContextMenu(ModalScreen):
     def __init__(self, items, x, y):
         super().__init__()
         self.items, self.at = items, (x, y)
+        self.held = True       # the right button that opened it is still down
+        self.dragged = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="ctx"):
@@ -531,6 +575,36 @@ class ContextMenu(ModalScreen):
 
     def on_option_list_option_selected(self, event):
         self.dismiss(event.option.id)
+
+    def _option_at(self, x, y):
+        """The index of the option at a screen position, or None."""
+        options = self.query_one(OptionList)
+        area = options.content_region
+        if not area.contains(x, y):
+            return None
+        index = y - area.y + options.scroll_offset.y
+        return index if 0 <= index < options.option_count else None
+
+    def on_mouse_move(self, event):
+        if not self.held or event.button != 3:
+            return
+        if (event.screen_x, event.screen_y) != self.at:
+            self.dragged = True
+        index = self._option_at(event.screen_x, event.screen_y)
+        if index is not None:
+            self.query_one(OptionList).highlighted = index
+
+    def on_mouse_up(self, event):
+        if not self.held or event.button != 3:
+            return
+        self.held = False
+        if not self.dragged:
+            return  # a quick right-click: the menu stays open
+        index = self._option_at(event.screen_x, event.screen_y)
+        if index is None:
+            self.dismiss(None)
+        else:
+            self.dismiss(self.items[index][0])
 
     def on_mouse_down(self, event):
         box = self.query_one("#ctx")
@@ -1712,52 +1786,40 @@ class SuperServeApp(App):
             widget = widget.parent
         return None
 
-    def _item_text(self, item):
-        """(text to copy, text a reply or elaborate is about, is it the model's)."""
-        if isinstance(item, CodeBlock):
-            fenced = f"```{item.lang}\n{item.code.rstrip()}\n```"
-            return item.code.rstrip("\n") + "\n", fenced, True
-        source = getattr(item, "reply_source", None)
-        if source is not None:
-            return source["text"].strip(), source["text"].strip(), True
-        if isinstance(item, UserMessage):
-            return item.text, item.text, False
-        if isinstance(item, Thinking):
-            return item.reason.strip(), item.reason.strip(), False
-        if isinstance(item, Note):
-            text = _plain(item.renderable_, item.size.width or 100)
-            return text, text, False
-        if isinstance(item, ToolLine):
-            text = _plain(item.head, item.size.width or 100)
-            return text, text, False
-        return "", "", False
+    def _from_the_model(self, widget):
+        """True if a widget is (part of) one of the model's replies."""
+        item = self._menu_target(widget)
+        return isinstance(item, CodeBlock) or getattr(item, "reply_source", None) is not None
 
     def on_mouse_down(self, event):
+        """Right-click on selected text: a menu to reply to it, copy it or ask
+        the model to elaborate on it."""
         if event.button != 3 or self.screen is not self.screen_stack[0]:
             return
-        item = self._menu_target(event.widget)
-        if item is None:
+        if not self.chat_log.region.contains(event.screen_x, event.screen_y):
             return
         event.stop()
-        copy, about, the_model = self._item_text(item)
-        selected = self.screen.get_selected_text()
-        if selected and selected.strip():
-            copy = about = selected.strip()
-        if not copy.strip():
+        selected = (self.screen.get_selected_text() or "").strip()
+        if not selected:
+            self.notify("Select some text first (drag over it), then right-click it",
+                        timeout=3)
             return
-        items = [("copy", "Copy selection" if selected and selected.strip() else "Copy")]
-        if the_model:
-            items = [("reply", "Reply"), items[0], ("elaborate", "Elaborate")]
+        if any(self._from_the_model(w) for w in self.screen.selections):
+            items = [("reply", "Reply"), ("copy", "Copy"), ("elaborate", "Elaborate")]
+        else:
+            items = [("copy", "Copy")]
 
         def chosen(choice):
+            if choice:
+                self.screen.clear_selection()
             if choice == "copy":
-                copy_text(self, copy)
+                copy_text(self, selected)
                 self.notify("Copied", timeout=2)
             elif choice == "reply":
-                self.set_replying(about)
+                self.set_replying(selected)
                 self.input.focus()
             elif choice == "elaborate":
-                self.call_later(self.elaborate, about)
+                self.call_later(self.elaborate, selected)
         self.push_screen(ContextMenu(items, event.screen_x, event.screen_y), chosen)
 
     def set_replying(self, text):
