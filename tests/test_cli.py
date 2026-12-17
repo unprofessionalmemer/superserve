@@ -187,20 +187,3 @@ def test_the_process_is_called_superserve(tmp_path):
                                                  "PYTHONPATH": str(Path(cli.__file__).resolve().parent.parent)}).stdout
     if sys.platform.startswith("linux"):
         assert out.split() == ["True", "superserve"]
-
-
-def test_terminal_title_is_set_and_put_back():
-    import io
-
-    class Tty(io.StringIO):
-        def isatty(self):
-            return True
-
-    stream = Tty()
-    with cli.terminal_title("SuperServe · my\x07proj", stream=stream):
-        assert stream.getvalue() == "\x1b[22;0t\x1b]0;SuperServe · myproj\x07"
-    assert stream.getvalue().endswith("\x1b[23;0t")
-    piped = io.StringIO()  # not a terminal: nothing written
-    with cli.terminal_title("x", stream=piped):
-        pass
-    assert piped.getvalue() == ""

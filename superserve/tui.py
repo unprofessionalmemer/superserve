@@ -36,7 +36,7 @@ from textual.widgets import (Button, ContentSwitcher, Input, Markdown, OptionLis
                              TextArea)
 from textual.widgets.option_list import Option
 
-from . import accel, chat, config, providers, tools, ui
+from . import accel, chat, config, providers, title, tools, ui
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -1045,6 +1045,7 @@ class SuperServeApp(App):
         self.border = BorderEffect(accel.profile(self.session.profile)["color"], active,
                                    self.session.profile if active else "")
         self.helpers = {}           # index -> [agent, state] for the running accelgen call
+        self.verb = title.pick_verb()  # "(Fiddling) superserve" in the terminal's title
 
     # -- layout ------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -1082,6 +1083,8 @@ class SuperServeApp(App):
         return cache[name]
 
     def on_mount(self):
+        # The terminal belongs to Textual now: titles go out through it.
+        title.current().writer = lambda text: self._driver and self._driver.write(text)
         self.chat_log = self.query_one("#chat", VerticalScroll)
         self.chat_log.anchor()
         self.input = self.query_one("#input", ChatInput)
@@ -1116,6 +1119,12 @@ class SuperServeApp(App):
         if state != self.state or label != self.state_label:
             self.state, self.state_label = state, label
             self.state_since = time.monotonic()
+        if state in ("confirm", "question"):
+            title.current().set(title.NEEDS_YOU)
+        elif state in ("wait", "stream"):
+            title.current().set(self.verb)
+        else:
+            title.current().set(None)
 
     def _tick(self):
         self._thinking_tick()
@@ -1728,6 +1737,7 @@ class SuperServeApp(App):
         turn_stats = {}
         loaded_before = (providers.is_cloud(session.model)
                          or chat.model_runtime(session.host, session.model) is not None)
+        self.verb = title.pick_verb(self.verb)  # a new word each turn
         self.set_state("wait", "thinking" if loaded_before else "loading the model")
         try:
             reply = chat.agent_turn(session.host, session.model, session.history,

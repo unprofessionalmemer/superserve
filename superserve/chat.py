@@ -2096,11 +2096,19 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
     """Run the interactive chat in the terminal (rich + prompt_toolkit)."""
     from . import config, ui
 
+    from . import title
+
+    def asking(fn):
+        def wrapped(*args, **kwargs):
+            with title.current().needs_you():
+                return fn(*args, **kwargs)
+        return wrapped
+
     session = ChatSession(
         model, host, system=system,
-        confirm=make_confirm(auto_approve, input_fn=lambda _p="": ui.ask_permission(),
+        confirm=make_confirm(auto_approve, input_fn=lambda _p="": asking(ui.ask_permission)(),
                              show_fn=ui.show_tool_request),
-        ask=ui.ask_questions,
+        ask=asking(ui.ask_questions),
     )
     if resume:
         session.load(resume)
@@ -2147,6 +2155,9 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
         session.history.append(session.user_message(text))
         out = ui.RichRenderer()
         turn_stats = {}
+        verb = title.pick_verb(getattr(title.current(), "verb", None))
+        title.current().verb = verb
+        title.current().set(verb)
         try:
             with ui.safe_interrupts():
                 reply = agent_turn(session.host, session.model, session.history,
@@ -2169,6 +2180,7 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
             from rich.markup import escape
             ui.console.print(f"  [red]⚠ {escape(str(e))}[/]")
             del session.history[before:]  # drop the message so it can be retried
+        title.current().set(None)
         session.save()
         ui.console.print()
 

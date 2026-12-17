@@ -259,7 +259,8 @@ def cmd_chat(args):
         model = resume.get("model") or model
     ensure_server(model)
     auto = getattr(args, "yes", False) or bool(config.get("auto_approve"))
-    with terminal_title(f"SuperServe · {os.path.basename(cwd) or cwd}"):
+    from . import title
+    with title.running(title.Title()):
         if _use_fullscreen(args):
             from . import tui
             session_id = tui.run(model, auto_approve=auto, resume=resume)
@@ -285,34 +286,6 @@ def name_process(name="superserve"):
         PR_SET_NAME = 15
         return libc.prctl(PR_SET_NAME, name.encode()[:15], 0, 0, 0) == 0
     except (OSError, AttributeError):
-        return False
-
-
-class terminal_title:
-    """Set the terminal's window/tab title while chatting, for terminals that
-    show a title the program sets (GNOME Terminal, kitty, iTerm, ...), and
-    put the earlier one back afterwards (xterm's title stack)."""
-
-    def __init__(self, title, stream=None):
-        self.title = "".join(ch for ch in title if ch.isprintable())
-        self.stream = stream or sys.stdout
-        self.on = self.stream.isatty() and os.environ.get("TERM") != "dumb"
-
-    def _write(self, text):
-        try:
-            self.stream.write(text)
-            self.stream.flush()
-        except (OSError, ValueError):
-            pass
-
-    def __enter__(self):
-        if self.on:
-            self._write(f"\x1b[22;0t\x1b]0;{self.title}\x07")  # save, then set
-        return self
-
-    def __exit__(self, *exc):
-        if self.on:
-            self._write("\x1b[23;0t")  # back to the saved title
         return False
 
 

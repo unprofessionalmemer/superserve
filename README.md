@@ -195,6 +195,15 @@ Line numbers in code blocks are never part of what's copied or quoted.
 
 In `/sessions`, click an id to copy it, then paste it after `/resume`.
 
+**The terminal's tab title** says what SuperServe is up to: `superserve` while
+it waits for you to type, `(Fiddling) superserve` while the model works (a
+different word each turn), and `(Needs you) superserve` when an approval or a
+question is waiting, so you can tell from another tab. When you quit, the
+earlier title comes back. Konsole normally names tabs `folder : program`, so
+SuperServe switches its own tab to the title it sets while it runs and
+switches it back afterwards. This works in both the full-screen and the inline
+chat.
+
 `superserve --inline` (or `superserve config set interface inline`) gives the
 chat that scrolls in the terminal instead, which suits SSH sessions and small
 windows. It shows the same numbers in a line under each reply:
