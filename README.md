@@ -203,6 +203,9 @@ earlier title comes back. Konsole normally names tabs `folder : program`, so
 SuperServe switches its own tab to the title it sets while it runs and
 switches it back afterwards. This works in both the full-screen and the inline
 chat.
+The full-screen chat shows the same word in its top bar, `(Fiddling) SuperServe`,
+fading gently in and out while the model works (and `(Needs you)` in yellow
+while it waits on you).
 
 `superserve --inline` (or `superserve config set interface inline`) gives the
 chat that scrolls in the terminal instead, which suits SSH sessions and small

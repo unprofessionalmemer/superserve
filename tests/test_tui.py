@@ -712,3 +712,56 @@ def test_selecting_in_a_long_code_block_leaves_out_the_line_numbers():
         got = await _select(pilot, block, 1 + gutter, 1 + gutter + 6, line=10)  # "x10 = "
         assert got == "x10 = ", got
     _run([_text_reply("Here:\n```python\n" + code + "```")], t)
+
+
+# -- the word in the top bar -------------------------------------------------------------
+def test_top_bar_shows_the_word_while_working_and_drops_it_after():
+    async def t(pilot, app):
+        assert "(" not in _plain(app.query_one("#topbar", Static))
+        await _send(pilot, app, "go")
+        await _until(pilot, lambda: f"({app.verb}) SuperServe"
+                     in _plain(app.query_one("#topbar", Static)))
+        await _until(pilot, lambda: not app.running)
+        await pilot.pause(0.3)
+        top = _plain(app.query_one("#topbar", Static))
+        assert "(" not in top and "SuperServe" in top
+    _run([SlowStreamFor(0.6)], t)
+
+
+def test_top_bar_says_needs_you_during_an_approval():
+    async def t(pilot, app):
+        await _send(pilot, app, "list files")
+        await _until(pilot, lambda: isinstance(app.screen, tui.ConfirmScreen))
+        await pilot.pause(0.2)
+        top = app.screen_stack[0].query_one("#topbar", Static)
+        assert "(Needs you) SuperServe" in _plain(top)
+        await pilot.press("n")
+    _run([_tool_reply("bash", {"command": "ls"}), _text_reply("ok")], t)
+
+
+def test_the_word_fades_smoothly():
+    colors = [tui.SuperServeApp.word_color("work", t / 20) for t in range(0, 33)]
+    assert len(set(colors)) > 10                     # many shades, not on/off
+    # one full pulse later it's the same shade again
+    assert tui.SuperServeApp.word_color("work", 0.3) == \
+        tui.SuperServeApp.word_color("work", 0.3 + tui.SuperServeApp.PULSE)
+    def brightness(c):
+        return sum(int(c[i:i + 2], 16) for i in (1, 3, 5))
+    steps = [abs(brightness(a) - brightness(b)) for a, b in zip(colors, colors[1:])]
+    assert max(steps) < 120                          # no sudden jumps between frames
+
+
+class SlowStreamFor:
+    """A reply written over `seconds`, then finished."""
+    def __init__(self, seconds):
+        self.seconds = seconds
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+    def __iter__(self):
+        end = time.monotonic() + self.seconds
+        while time.monotonic() < end:
+            time.sleep(0.05)
+            yield f'data: {json.dumps({"choices": [{"delta": {"content": "word "}}]})}\n'.encode()
+        yield b"data: [DONE]\n"

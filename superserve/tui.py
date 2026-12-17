@@ -1097,6 +1097,7 @@ class SuperServeApp(App):
             self._render_history(self.session.history)
         self.set_interval(0.05, self._drain)
         self.set_interval(BorderEffect.FRAME, self._paint_border)
+        self.set_interval(BorderEffect.FRAME, self._paint_word)
         self.set_interval(0.25, self._tick)
         self.set_interval(3, self.poll_runtime)
         self.poll_runtime()
@@ -1164,9 +1165,43 @@ class SuperServeApp(App):
         self._w("status-right").update(right)
 
     # -- details: top bar and side panel ---------------------------------------
-    def refresh_details(self):
+    # The word in the top bar, "(Fiddling) SuperServe", fades in and out.
+    PULSE = 1.6                   # seconds for one fade out and back in
+    WORD_COLORS = {"work": (95, 215, 255), "you": (255, 200, 60)}
+    DIM = (70, 70, 80)
+
+    def _top_word(self):
+        """("Fiddling", "work"), ("Needs you", "you"), or None when idle."""
+        if self.state in ("confirm", "question"):
+            return title.NEEDS_YOU, "you"
+        if self.running:
+            return self.verb, "work"
+        return None
+
+    @classmethod
+    def word_color(cls, kind, now):
+        """The word's colour at a moment: a smooth fade between dim and bright."""
+        phase = (math.sin(2 * math.pi * now / cls.PULSE) + 1) / 2   # 0..1
+        amount = 0.3 + 0.7 * phase
+        bright = cls.WORD_COLORS[kind]
+        r, g, b = (round(d + (c - d) * amount) for c, d in zip(bright, cls.DIM))
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    def _paint_word(self):
+        word = self._top_word()
+        if word is None and getattr(self, "_word_shown", None) is None:
+            return
+        self._word_shown = word
+        self._w("topbar").update(self._top_text())
+
+    def _top_text(self):
         top = Text()
-        top.append("✦ SuperServe", style="bold cyan")
+        top.append("✦ ", style="bold cyan")
+        word = self._top_word()
+        if word is not None:
+            text, kind = word
+            top.append(f"({text}) ", style=f"bold {self.word_color(kind, time.monotonic())}")
+        top.append("SuperServe", style="bold cyan")
         top.append("   ")
         top.append(self.session.model, style="bold")
         if accel.is_active(self.session.profile):
@@ -1174,8 +1209,10 @@ class SuperServeApp(App):
             top.append(f"   ⚡ {self.session.profile}", style=f"bold {prof['color']}")
             top.append(f" helpers on {accel.helper_model()}", style="dim")
         top.append("   " + ui.short_path(self.session.cwd), style="dim")
-        self._w("topbar").update(top)
+        return top
 
+    def refresh_details(self):
+        self._w("topbar").update(self._top_text())
         self._w("p-model").update(self._panel_model())
         self._w("p-speed").update(self._panel_speed())
         self._w("p-context").update(self._panel_context())
