@@ -771,8 +771,9 @@ def help_renderable(keys=None):
     return Padding(table, (0, 0, 0, 2))
 
 
-def sessions_table(sessions, current_cwd=None, width=None):
-    """Saved sessions as a table. Widths are worked out here because rich
+def sessions_table(sessions, current_cwd=None, width=None, on_id=None):
+    """Saved sessions as a table. `on_id(id)` gives an action to run when an
+    id is clicked (in the full-screen chat). Widths are worked out here because rich
     otherwise squeezes short columns (like the turn count) to nothing on a
     narrow terminal: id, date and count always show in full, and the folder
     and first message share what is left, cut short with … if needed."""
@@ -795,7 +796,11 @@ def sessions_table(sessions, current_cwd=None, width=None):
     table.add_column("folder", style="dim", no_wrap=True, overflow="ellipsis", width=folder_w)
     table.add_column("first message", no_wrap=True, overflow="ellipsis", width=title_w)
     for r in rows:
-        table.add_row(*(Text(cell) for cell in r))  # titles are user text, not markup
+        cells = [Text(cell) for cell in r]  # titles are user text, not markup
+        if on_id and re.fullmatch(r"[\w.-]+", r[0]):
+            from rich.style import Style
+            cells[0].stylize(Style(meta={"@click": on_id(r[0])}, underline=True))
+        table.add_row(*cells)
     return table
 
 

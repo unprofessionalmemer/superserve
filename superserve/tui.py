@@ -15,6 +15,9 @@ second, so the model is never held up waiting on the screen.
 import collections
 import math
 import os
+import shutil
+import sys
+import subprocess
 import threading
 import time
 from datetime import datetime
@@ -41,7 +44,9 @@ KEYS_HELP = (
     ("Enter", "send"),
     ("Alt+Enter / Ctrl+J", "new line"),
     ("↑ / ↓", "earlier messages (at the top / bottom line)"),
-    ("Esc or Ctrl+C", "stop the current reply"),
+    ("Esc", "stop the current reply"),
+    ("Ctrl+C", "copy the selected text (or stop the reply if nothing is selected)"),
+    ("Right-click", "a reply: reply to it, copy it or ask to elaborate; anything else: copy"),
     ("Ctrl+B", "show / hide the side panel"),
     ("Ctrl+T", "toggle auto-approve"),
     ("Ctrl+L", "new conversation"),
@@ -149,14 +154,75 @@ class TuiAsk:
 # Widgets
 # ---------------------------------------------------------------------------
 
+def copy_text(app, text):
+    """Put text on the clipboard: through the terminal (OSC 52), and with the
+    system's own tool where there is one, as not every terminal passes OSC 52 on."""
+    app.copy_to_clipboard(text)
+    _system_copy(text)
+
+
+def _system_copy(text):
+    tools_ = []
+    if os.environ.get("WAYLAND_DISPLAY"):
+        tools_.append(["wl-copy"])
+    if os.environ.get("DISPLAY"):
+        tools_.append(["xclip", "-selection", "clipboard"])
+    if sys.platform == "darwin":
+        tools_.append(["pbcopy"])
+    for cmd in tools_:
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode(), timeout=3,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+
+def quote(text, limit=1500):
+    """Text as a markdown quote, cut short past `limit` characters."""
+    text = text.strip()
+    if len(text) > limit:
+        text = text[:limit].rstrip() + " …"
+    return "\n".join("> " + line if line.strip() else ">" for line in text.splitlines())
+
+
+def _plain(renderable, width=100):
+    """What a rich renderable reads as, as plain text."""
+    if isinstance(renderable, Text):
+        return renderable.plain
+    if isinstance(renderable, str):
+        return renderable
+    from rich.console import Console
+    console = Console(width=max(width, 20), record=True, file=open(os.devnull, "w"),
+                      color_system=None)
+    console.print(renderable)
+    return "\n".join(line.rstrip() for line in console.export_text().splitlines()).strip()
+
+
 class UserMessage(Static):
     def __init__(self, text, refs=()):
         from . import references
+        self.text = text
         t = Text("› ", style="bold cyan")
-        t.append(text)
+        quoted, rest = _split_quote(text)
+        if quoted:
+            t.append(quoted + ("\n  " if rest else ""), style="dim")
+        t.append(rest)
         for n, ref in enumerate(refs or (), 1):
             t.append(f"\n  ⎘ reference {references.label(ref, n)}", style="dim cyan")
         super().__init__(t, classes="user")
+
+
+def _split_quote(text):
+    """("> quoted lines", the rest) for a message that starts with a quote."""
+    lines = text.split("\n")
+    n = 0
+    while n < len(lines) and lines[n].startswith(">"):
+        n += 1
+    if not n:
+        return "", text
+    return "\n  ".join(lines[:n]), "\n".join(lines[n:]).strip()
 
 
 class Note(Static):
@@ -165,6 +231,7 @@ class Note(Static):
     def __init__(self, renderable, kind="info"):
         if isinstance(renderable, str):
             renderable = Text.from_markup(renderable)
+        self.renderable_ = renderable
         super().__init__(renderable, classes=f"note {kind}")
 
 
@@ -306,7 +373,7 @@ class CodeBlock(Static):
         if not self.done:
             return
         if event.y == 0 and self._copy_at is not None and event.x >= self._copy_at:
-            self.app.copy_to_clipboard(self.code.rstrip("\n") + "\n")
+            copy_text(self.app, self.code.rstrip("\n") + "\n")
             self.app.notify("Code copied", timeout=2)
             return
         self.expanded = not self.expanded
@@ -428,6 +495,50 @@ class ChatInput(TextArea):
                 self._set_text(self.past_inputs[self.hist_pos])
             return
         await super()._on_key(event)
+
+
+class ContextMenu(ModalScreen):
+    """The right-click menu: a short list at the mouse. A pick, Esc or a click
+    anywhere else closes it."""
+
+    DEFAULT_CSS = """
+    ContextMenu { background: transparent; }
+    #ctx { width: auto; height: auto; border: round $accent; background: $surface;
+           padding: 0; }
+    #ctx OptionList { width: auto; min-width: 14; height: auto; border: none;
+                      padding: 0; background: $surface; }
+    """
+    BINDINGS = [Binding("escape", "close", "Close", show=False)]
+
+    def __init__(self, items, x, y):
+        super().__init__()
+        self.items, self.at = items, (x, y)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="ctx"):
+            yield OptionList(*[Option(label, id=key) for key, label in self.items])
+
+    def on_mount(self):
+        self.query_one(OptionList).focus()
+        self.call_after_refresh(self._place)
+
+    def _place(self):
+        box = self.query_one("#ctx")
+        w, h = box.outer_size
+        x = max(0, min(self.at[0], self.size.width - w))
+        y = max(0, min(self.at[1], self.size.height - h))
+        box.styles.offset = (x, y)
+
+    def on_option_list_option_selected(self, event):
+        self.dismiss(event.option.id)
+
+    def on_mouse_down(self, event):
+        box = self.query_one("#ctx")
+        if not box.region.contains(event.screen_x, event.screen_y):
+            self.dismiss(None)
+
+    def action_close(self):
+        self.dismiss(None)
 
 
 class ConfirmScreen(ModalScreen):
@@ -785,6 +896,8 @@ class SuperServeApp(App):
     #edge { height: 1; }
     #refs { height: auto; padding: 0 1; color: $text-muted; }
     #refs.empty { display: none; }
+    #replying { height: auto; max-height: 4; padding: 0 1; color: $text-muted; }
+    #replying.empty { display: none; }
     #statusbar { height: 1; background: $boost; }
     #status-left { width: 1fr; padding: 0 1; }
     #status-right { width: auto; padding: 0 1; }
@@ -812,7 +925,7 @@ class SuperServeApp(App):
 
     BINDINGS = [
         Binding("escape", "stop", "Stop", priority=True, show=False),
-        Binding("ctrl+c", "stop", "Stop", priority=True, show=False),
+        Binding("ctrl+c", "copy_or_stop", "Copy / stop", priority=True, show=False),
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("ctrl+d", "quit_if_empty", "Quit", show=False),
         Binding("ctrl+b", "toggle_panel", "Panel"),
@@ -838,6 +951,8 @@ class SuperServeApp(App):
         self.live_tokens, self.live_seconds = 0, 0.0
         self.current_md = None
         self.current_code = None   # the CodeBlock being written into
+        self.current_source = None  # {"text": ...} of the reply part being written
+        self.replying_to = None    # text the next message replies to
         self._pending_text = ""    # reply text held until its line is complete
         self._line_start = True
         self.thinking = None  # the Thinking block in the chat, while the model works
@@ -870,6 +985,7 @@ class SuperServeApp(App):
                 yield Static(classes="panel", id="p-activity")
                 yield Static(classes="panel", id="p-files")
         with Vertical(id="composer"):
+            yield Static(id="replying", classes="empty")
             yield Static(id="refs")
             yield Static(id="hints")
             yield Static(id="edge")
@@ -1259,6 +1375,9 @@ class SuperServeApp(App):
         a CodeBlock. Text is split at line starts, where fences can begin."""
         if text.strip():
             self._end_thinking()
+        if self.current_source is None:
+            self.current_source = {"role": "assistant", "text": ""}
+        self.current_source["text"] += text
         self._pending_text += text
         while self._pending_text:
             nl = self._pending_text.find("\n")
@@ -1285,6 +1404,7 @@ class SuperServeApp(App):
                 if line.strip().startswith(_FENCE):
                     self.current_md = None
                     self.current_code = CodeBlock(line.strip()[3:].strip())
+                    self.current_code.reply_source = self.current_source
                     await self.chat_log.mount(self.current_code)
                     continue
                 await self._append_md(line)
@@ -1303,6 +1423,7 @@ class SuperServeApp(App):
             if not text.strip():
                 return
             self.current_md = Markdown()
+            self.current_md.reply_source = self.current_source
             await self.chat_log.mount(self.current_md)
             text = text.lstrip("\n")
         await self.current_md.append(text)
@@ -1320,6 +1441,7 @@ class SuperServeApp(App):
             await self._append_md(pending)
         self._line_start = True
         self.current_md = None
+        self.current_source = None
 
     def _record_activity(self, name, args):
         summary = f"{name} {ui._summarize_args(name, args)}"
@@ -1412,6 +1534,13 @@ class SuperServeApp(App):
         if text.startswith("/"):
             await self._slash(text)
             return
+        if self.replying_to:
+            text = quote(self.replying_to) + "\n\n" + text
+            self.set_replying(None)
+        await self.send(text)
+
+    async def send(self, text):
+        """Send a message from the user (typed, or picked from a menu)."""
         self.current_md = None
         message = self.session.user_message(text)
         self._show_references()
@@ -1429,6 +1558,18 @@ class SuperServeApp(App):
             await self.chat_log.mount(Note(ui.help_renderable(KEYS_HELP)))
             return
         notes = []
+        if name == "/sessions":
+            found = config.list_sessions(limit=15)
+            if not found:
+                await self.chat_log.mount(Note("  [dim]no saved conversations yet[/]"))
+                return
+            width = max(self.chat_log.size.width - 4, 40)
+            await self.chat_log.mount(Note(ui.sessions_table(
+                found, self.session.cwd, width=width,
+                on_id=lambda sid: f"app.copy_session_id({sid!r})")))
+            await self.chat_log.mount(Note("  [dim]click an id to copy it · continue one "
+                                           "with /resume <id>[/]"))
+            return
         try:
             chat._handle_slash(text, self.session, say=notes.append)
         except SystemExit:
@@ -1480,12 +1621,16 @@ class SuperServeApp(App):
                     line = ToolLine(fn.get("name", "?"), args if isinstance(args, dict) else {})
                     pending[tc.get("id")] = line
                     self.chat_log.mount(line)
-                for part in split_code(str(m.get("content") or "")):
+                source = {"role": "assistant", "text": str(m.get("content") or "")}
+                for part in split_code(source["text"]):
                     if part[0] == "md":
-                        self.chat_log.mount(Markdown(part[1]))
+                        md = Markdown(part[1])
+                        md.reply_source = source
+                        self.chat_log.mount(md)
                     else:
                         block = CodeBlock(part[1])
                         block.code = part[2]
+                        block.reply_source = source
                         block.finish()
                         self.chat_log.mount(block)
             elif role == "tool":
@@ -1539,8 +1684,115 @@ class SuperServeApp(App):
             self.call_from_thread(self.refresh_details)
 
     # -- actions --------------------------------------------------------------------
+    # -- copying, right-click menu and replies ---------------------------------
+    def action_copy_session_id(self, sid):
+        copy_text(self, sid)
+        self.notify(f"Copied {sid} · paste it after /resume", timeout=3)
+
+    def action_copy_or_stop(self):
+        """Ctrl+C: copy what's selected; with nothing selected, stop the reply."""
+        picked = None
+        if isinstance(self.focused, ChatInput) and self.focused.selected_text:
+            picked = self.focused.selected_text
+        elif self.screen is self.screen_stack[0]:
+            picked = self.screen.get_selected_text()
+        if picked:
+            copy_text(self, picked)
+            self.screen.clear_selection()
+            self.notify("Copied", timeout=2)
+            return
+        self.action_stop()
+
+    def _menu_target(self, widget):
+        """The chat item a right-click landed on (a reply part, a message, a
+        note ...), or None."""
+        while widget is not None and widget is not self.chat_log:
+            if getattr(widget, "parent", None) is self.chat_log:
+                return widget
+            widget = widget.parent
+        return None
+
+    def _item_text(self, item):
+        """(text to copy, text a reply or elaborate is about, is it the model's)."""
+        if isinstance(item, CodeBlock):
+            fenced = f"```{item.lang}\n{item.code.rstrip()}\n```"
+            return item.code.rstrip("\n") + "\n", fenced, True
+        source = getattr(item, "reply_source", None)
+        if source is not None:
+            return source["text"].strip(), source["text"].strip(), True
+        if isinstance(item, UserMessage):
+            return item.text, item.text, False
+        if isinstance(item, Thinking):
+            return item.reason.strip(), item.reason.strip(), False
+        if isinstance(item, Note):
+            text = _plain(item.renderable_, item.size.width or 100)
+            return text, text, False
+        if isinstance(item, ToolLine):
+            text = _plain(item.head, item.size.width or 100)
+            return text, text, False
+        return "", "", False
+
+    def on_mouse_down(self, event):
+        if event.button != 3 or self.screen is not self.screen_stack[0]:
+            return
+        item = self._menu_target(event.widget)
+        if item is None:
+            return
+        event.stop()
+        copy, about, the_model = self._item_text(item)
+        selected = self.screen.get_selected_text()
+        if selected and selected.strip():
+            copy = about = selected.strip()
+        if not copy.strip():
+            return
+        items = [("copy", "Copy selection" if selected and selected.strip() else "Copy")]
+        if the_model:
+            items = [("reply", "Reply"), items[0], ("elaborate", "Elaborate")]
+
+        def chosen(choice):
+            if choice == "copy":
+                copy_text(self, copy)
+                self.notify("Copied", timeout=2)
+            elif choice == "reply":
+                self.set_replying(about)
+                self.input.focus()
+            elif choice == "elaborate":
+                self.call_later(self.elaborate, about)
+        self.push_screen(ContextMenu(items, event.screen_x, event.screen_y), chosen)
+
+    def set_replying(self, text):
+        """Quote `text` in the next message (None: don't)."""
+        self.replying_to = text
+        box = self._w("replying")
+        if not text:
+            box.update("")
+            box.add_class("empty")
+            return
+        import re
+        first = re.sub(r"[*_`#>]+|^\s*[-•]\s+", "", text, flags=re.M)
+        first = " ".join(first.split())
+        first = first[:90] + ("…" if len(first) > 90 else "")
+        t = Text("↳ replying to: ", style="cyan")
+        t.append(first, style="italic")
+        t.append("   (click here to cancel)", style="dim")
+        box.update(t)
+        box.remove_class("empty")
+
+    async def elaborate(self, text):
+        if self.running:
+            self.notify("SuperServe is still answering. Ask again when it's done.",
+                        severity="warning")
+            return
+        await self.send("Elaborate on this part of your reply: go into more depth, and "
+                        "give examples where they help.\n\n" + quote(text))
+
+    def on_click(self, event):
+        if getattr(event.widget, "id", None) == "replying" and self.replying_to:
+            self.set_replying(None)
+
     def action_stop(self):
-        if not self.running or isinstance(self.screen, (ConfirmScreen, QuestionScreen)):
+        if not self.running or isinstance(self.screen,
+                                          (ConfirmScreen, QuestionScreen, ContextMenu)):
             raise SkipAction()  # let the input / approval dialog handle the key
         if self.cancel is not None:
             self.cancel.trigger()

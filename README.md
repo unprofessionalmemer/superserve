@@ -173,9 +173,21 @@ terminals) shows:
 The bottom bar shows what is happening right now (`loading the model`,
 `thinking`, `writing · 8.7 tok/s`, `waiting for your answer`) and the context
 meter. Keys: **Enter** send · **Alt+Enter / Ctrl+J** new line · **↑ / ↓**
-earlier messages · **Esc** (or Ctrl+C) stop the reply · **Ctrl+T** toggle
-auto-approve · **Ctrl+R** add a reference (an image from the clipboard) ·
-**Ctrl+L** new chat · **Ctrl+Q** quit.
+earlier messages · **Esc** stop the reply · **Ctrl+C** copy the selected text
+(or stop the reply when nothing is selected) · **Ctrl+T** toggle auto-approve ·
+**Ctrl+R** add a reference (an image from the clipboard) · **Ctrl+L** new chat
+· **Ctrl+Q** quit.
+
+**Right-click** anything in the chat for a menu:
+
+- **On a reply** (or one of its code blocks): **Reply** quotes that part in
+  your next message (shown above the input; click the line to cancel),
+  **Copy** copies it (just the code, for a code block), and **Elaborate** asks
+  the model to go into more depth on it straight away.
+- **On anything else** (your messages, notes, tool lines): **Copy**.
+- **With text selected** (drag over it), the menu works on the selection.
+
+In `/sessions`, click an id to copy it, then paste it after `/resume`.
 
 `superserve --inline` (or `superserve config set interface inline`) gives the
 chat that scrolls in the terminal instead, which suits SSH sessions and small

@@ -30,3 +30,10 @@ def no_cloud_keys(monkeypatch):
     for _url, names, _label, _sees in providers.PROVIDERS.values():
         for name in names:
             monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_system_clipboard(monkeypatch):
+    """Copying in the full-screen chat must not reach the real clipboard."""
+    from superserve import tui
+    monkeypatch.setattr(tui, "_system_copy", lambda text: None)
