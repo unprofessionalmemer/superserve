@@ -76,6 +76,10 @@ class TuiRenderer:
             self.wrote_text = True
             self._put("text", frag)
 
+    def drop_tail(self, count):
+        """Take back the last `count` characters of the reply (a loop)."""
+        self._put("drop_tail", count)
+
     def wait(self, label="thinking"):
         self.app.set_state("wait", label)
 
@@ -1399,6 +1403,8 @@ class SuperServeApp(App):
                     while self.events and self.events[0][0] == "text":
                         parts.append(self.events.popleft()[1])
                     await self._append_text("".join(parts))
+                elif kind == "drop_tail":
+                    await self._drop_tail(event[1])
                 elif kind == "tool_call":
                     self.current_md = None
                     line = ToolLine(event[1], event[2])
@@ -1570,6 +1576,21 @@ class SuperServeApp(App):
                                              self._pending_text[nl + 1:])
             await self._append_md(chunk)
             self._line_start = chunk.endswith("\n")
+
+    async def _drop_tail(self, count):
+        """Remove the last `count` characters of the reply being written."""
+        if self.current_source is not None:
+            self.current_source["text"] = self.current_source["text"][:-count]
+        held = min(count, len(self._pending_text))
+        self._pending_text = self._pending_text[:len(self._pending_text) - held]
+        count -= held
+        if not count:
+            return
+        if self.current_code is not None:
+            self.current_code.code = self.current_code.code[:-count]
+            self.current_code.draw()
+        elif self.current_md is not None:
+            await self.current_md.update(self.current_md.source[:-count])
 
     async def _append_md(self, text):
         if self.current_md is None:

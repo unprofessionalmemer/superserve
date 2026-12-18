@@ -381,6 +381,12 @@ class RichRenderer:
             self._ensure_live()
             self._commit()
 
+    def drop_tail(self, count):
+        """Take back the last `count` characters of the reply (a loop), as far
+        as they aren't printed for good yet."""
+        with _drawing_guard(), self._lock:
+            self.pending = self.pending[:max(0, len(self.pending) - count)]
+
     def flush(self):
         """Print everything pending and close the live region (e.g. before
         asking the user something)."""

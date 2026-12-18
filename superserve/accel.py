@@ -1044,6 +1044,8 @@ class Run:
             f"{self.host}/v1/chat/completions",
             self.chat._make_request(model, history, False, max_tokens=HELPER_MAX_TOKENS),
             cancel=child)
+        if resp.get("_looped"):
+            return False  # it got stuck repeating itself: not a whole file
         reply = resp["choices"][0]["message"].get("content") or ""
         history.append({"role": "assistant", "content": reply})
         content = _code_block(reply)

@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import providers, tools
+from . import loops, providers, tools
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 MAX_AGENT_TURNS = 12  # safety cap on number of consecutive tool-call loops
@@ -375,20 +375,33 @@ class Cancel:
 
 
 def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, cancel=None,
-                 on_reason=None):
+                 on_reason=None, may_repeat=False):
     """Send a streaming chat request; return a non-streaming-shaped response.
 
     Text is passed to on_text as it arrives (held back where it may be an
     inline tool call). Structured tool-call deltas are reassembled by index.
     A thinking model's reasoning goes to on_reason, never into the answer.
     The returned dict has the same shape as a "stream": false response, with
-    any inline tool calls already moved into message.tool_calls."""
+    any inline tool calls already moved into message.tool_calls.
+
+    A model that gets stuck repeating itself is stopped: "_looped" then says
+    where ("answer", "thinking" or "call"), the text keeps the passage once,
+    and no tool call is returned. "_repeated" is how many characters already
+    sent to on_text were repeats. `may_repeat`: the user asked for repetition,
+    so it takes much more of it."""
     import time as _time
     streamer = _ContentStreamer(on_text, on_hold) if on_text else None
     reasoning = []
+    looped = None
+    answer_guard = loops.Guard(patient=may_repeat)
+    reason_guard = loops.Guard(patient=may_repeat)
+    call_guards = {}
+    stuck_thinking = []
 
     def keep_reason(text):
         reasoning.append(text)
+        if reason_guard.feed(text):
+            stuck_thinking.append(True)
         if on_reason:
             on_reason(text)
     thinker = _ThinkSplitter(keep_reason)
@@ -437,10 +450,25 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
                     if on_progress:
                         on_progress(stats["chunks"], now - stats["first"])
                 _consume_delta(delta, content, calls, streamer, on_hold)
+                if stuck_thinking:
+                    looped = "thinking"
+                elif delta.get("content") and answer_guard.feed(delta["content"]):
+                    looped = "answer"
+                for i, c in calls.items():
+                    guard = call_guards.setdefault(i, loops.Guard(code=True))
+                    if guard.feed(c["arguments"][len(guard.text):]):
+                        looped = "call"
+                if looped:
+                    break  # leaving the `with` closes the stream, which stops the model
         except (OSError, ValueError):
             if cancel and cancel.is_set():
                 raise KeyboardInterrupt
             raise
+    if looped:
+        stats["ended"] = _time.monotonic()
+        if cancel:
+            cancel.check()
+        return _stopped_response(looped, answer_guard, streamer, stats, bool(reasoning))
     tail = thinker.finish()
     if tail:
         _consume_delta({"content": tail}, content, calls, streamer, on_hold)
@@ -462,6 +490,29 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
     response["_reasoned"] = bool(reasoning)
     response["_finish"] = stats.get("finish")
     return response
+
+
+def _stopped_response(looped, guard, streamer, stats, reasoned):
+    """The response of a model that was stopped for repeating itself. Its tool
+    calls are dropped: they're unfinished, or part of the loop."""
+    text, repeated = None, 0
+    if looped == "answer":
+        if streamer is None:
+            streamer = _ContentStreamer(lambda _: None)
+            streamer.feed(guard.text)
+        if streamer.mode == "likely":
+            looped = "call"  # a tool call written as text
+        else:
+            text = guard.trimmed()
+            if streamer.mode == "live":
+                repeated = len(guard.text) - len(text)
+            if text.count("```") % 2:
+                text += "\n```"
+    if streamer:
+        streamer.finish(discard=True)
+    return {"choices": [{"message": {"role": "assistant", "content": text}}],
+            "_calls": [], "_stats": summarize_stats(stats), "_reasoned": reasoned,
+            "_finish": "loop", "_looped": looped, "_repeated": repeated}
 
 
 def _make_room(history, keep=4, longer_than=1200):
@@ -975,7 +1026,7 @@ class _Renderer:
             self.at_line_start = frag.endswith("\n")
             self.wrote_text = True
 
-    def line(self, text):
+    def line(self, text, style=None):
         with self._lock:
             self._clear()
             if not self.at_line_start:
@@ -1402,6 +1453,10 @@ def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats
     ran = set()  # commands carried out from replies: never twice in a turn
     changed = set()  # files changed this turn, checked when the model says it's done
     checks, reported = 0, set()
+    stuck = 0  # times it was stopped for repeating itself
+    request = next((m.get("content") for m in reversed(history) if m.get("role") == "user"
+                    and not str(m.get("content")).startswith(AUTO_PREFIX)), "")
+    may_repeat = loops.asked_to_repeat(request)
     sees = False
     if any(m.get("references") for m in history):
         from . import references
@@ -1413,7 +1468,8 @@ def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats
         response = _stream_chat(f"{host}/v1/chat/completions",
                                 _make_request(model, history, True, allowed=known, extra=extra,
                                               max_tokens=max_tokens, sees_images=sees),
-                                on_text, on_hold, on_progress, cancel, on_reason)
+                                on_text, on_hold, on_progress, cancel, on_reason,
+                                may_repeat)
         turn = merge_stats(turn, response.get("_stats") or {})
         if stats is not None:
             stats.clear()
@@ -1421,6 +1477,31 @@ def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats
         if on_stats:
             on_stats(turn)
         calls = response["_calls"]
+        if response.get("_looped"):
+            # The repeats stay out of the history: seeing them would set it
+            # off again. Files and commands in a looping reply are not used.
+            content = response["choices"][0]["message"].get("content") or ""
+            if content:
+                history.append({"role": "assistant", "content": content})
+                if out:
+                    if response["_repeated"] and hasattr(out, "drop_tail"):
+                        out.drop_tail(response["_repeated"])
+                    out.line("the model got stuck repeating itself, so it was stopped. "
+                             "Say \"continue\" if the answer isn't complete", "dim")
+                return content
+            stuck += 1
+            if out:
+                out.line("the model got stuck repeating itself, so it was stopped"
+                         + (": trying again" if stuck < 3 else ""), "dim")
+            if stuck >= 3:
+                return ""
+            what = ("thinking" if response["_looped"] == "thinking"
+                    else "tool call, which was not run,")
+            history.append({"role": "user", "content": AUTO_PREFIX + (
+                f"Your last {what} got stuck repeating the same text and was stopped. "
+                "Carry on without repeating yourself: make the tool call you need, or "
+                "give your answer.")})
+            continue
         if response.get("_finish") == "length" and not max_tokens and not cut_off:
             # The conversation filled the context window mid-reply.
             cut_off = True

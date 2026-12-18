@@ -319,6 +319,16 @@ shows the current state, and `/limits on` brings the limits back. The setting
 belongs to that chat: it's kept when you resume it, and a new chat or `/clear`
 starts with the limits on. While they're off, the status bar says "no limits".
 
+#### Replies that get stuck
+
+Small models sometimes fall into a loop and write the same words over and
+over. SuperServe notices, stops the model, and takes the repeats out of the
+reply and out of the chat's history (where they could set it off again). Say
+"continue" if the answer wasn't complete. When it happens in the model's
+thinking or in a tool call, nothing is run and the model is asked to try
+again, up to twice. This stays on with `/limits off`. Code gets more room, as
+does a message that asks for repetition ("say hello 100 times").
+
 ### Internet access
 
 The agent can look things up: `web_search` finds documentation and answers,
