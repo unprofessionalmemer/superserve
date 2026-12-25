@@ -45,6 +45,8 @@ KEYS_HELP = (
     ("Alt+Enter / Ctrl+J", "new line"),
     ("↑ / ↓", "earlier messages (at the top / bottom line)"),
     ("Esc", "stop the current reply"),
+    ("Ctrl+K / Esc twice", "force stop: stop the model and free its memory at once "
+                           "(also the ■ force stop button)"),
     ("Ctrl+C", "copy the selected text (or stop the reply if nothing is selected)"),
     ("Select + right-click", "select text (drag over it), then right-click it: reply to "
                              "it, copy it, or ask the model to elaborate on it"),
@@ -1010,6 +1012,7 @@ class SuperServeApp(App):
     #statusbar { height: 1; background: $boost; }
     #status-left { width: 1fr; padding: 0 1; }
     #status-right { width: auto; padding: 0 1; }
+    #force { width: auto; padding: 0 1; }
     ConfirmScreen { align: center middle; }
     #dialog { width: 90%; max-width: 110; height: auto; max-height: 85%;
               border: thick $warning; background: $surface; padding: 0 1; }
@@ -1034,6 +1037,7 @@ class SuperServeApp(App):
 
     BINDINGS = [
         Binding("escape", "stop", "Stop", priority=True, show=False),
+        Binding("ctrl+k", "force_stop", "Force stop", priority=True, show=False),
         Binding("ctrl+c", "copy_or_stop", "Copy / stop", priority=True, show=False),
         Binding("ctrl+q", "quit", "Quit", priority=True),
         Binding("ctrl+d", "quit_if_empty", "Quit", show=False),
@@ -1102,6 +1106,7 @@ class SuperServeApp(App):
             yield ChatInput(self.history, id="input")
         with Horizontal(id="statusbar"):
             yield Static(id="status-left")
+            yield Static(id="force")
             yield Static(id="status-right")
 
     def _w(self, name):
@@ -1197,7 +1202,9 @@ class SuperServeApp(App):
             right.append("auto-approve ", style="yellow")
         if self.session.unlimited:
             right.append("no limits ", style="yellow")
-        hint = "Esc stop" if self.running else "^B panel  ^Q quit"
+        hint = "Esc stop  ^K force" if self.running else "^B panel  ^Q quit"
+        self._w("force").update(Text("■ force stop", style="bold white on dark_red")
+                                if self.running else "")
         right.append(hint, style="dim")
         self._w("status-right").update(right)
 
@@ -1693,6 +1700,10 @@ class SuperServeApp(App):
 
     async def on_chat_input_submitted(self, message: ChatInput.Submitted):
         text = message.text.strip() or ("(see the reference)" if self.session.references else "")
+        if self.running and text.split()[:1] in (["/forcestop"], ["/unload"]):
+            self.input.load_text("")
+            self.action_force_stop()
+            return
         if self.running:
             self.notify("SuperServe is still answering. Press Esc to stop it first.",
                         severity="warning")
@@ -1956,14 +1967,35 @@ class SuperServeApp(App):
     def on_click(self, event):
         if getattr(event.widget, "id", None) == "replying" and self.replying_to:
             self.set_replying(None)
+        if getattr(event.widget, "id", None) == "force" and self.running:
+            self.action_force_stop()
 
     def action_stop(self):
         if not self.running or isinstance(self.screen,
                                           (ConfirmScreen, QuestionScreen, ContextMenu)):
             raise SkipAction()  # let the input / approval dialog handle the key
         if self.cancel is not None:
+            if self.cancel.is_set():  # Esc again: it isn't stopping fast enough
+                self.action_force_stop()
+                return
             self.cancel.trigger()
             self.set_state("wait", "stopping")
+
+    def action_force_stop(self):
+        """Stop the reply and every local model right away, freeing their
+        memory: for a model that is swamping the computer."""
+        if self.cancel is not None:
+            self.cancel.trigger()
+        if self.running:
+            self.set_state("wait", "force-stopping")
+        self._force_stop()
+
+    @work(thread=True, group="force")
+    def _force_stop(self):
+        from . import memory
+        line = memory.describe(memory.force_stop(self.session.host))
+        self.events.append(("note", "■ " + line, None))
+        self.call_from_thread(self.poll_runtime)
 
     def action_quit_if_empty(self):
         if self.input.text:

@@ -397,6 +397,13 @@ def cmd_stop(args):
         ui.console.print(f"[yellow]the model server is still answering[/] [dim]({hint})[/]")
 
 
+def cmd_force_stop(args):
+    """Stop every model right away and free its memory, without stopping the
+    model server: for a model that is swamping the computer."""
+    from . import memory
+    _ui().console.print("[green]■[/] " + memory.describe(memory.force_stop(OLLAMA_ENDPOINT)))
+
+
 def cmd_serve(args):
     """Start the SuperServe proxy (rewrites tool calls for pi)."""
     ui = _ui()
@@ -647,12 +654,24 @@ def cmd_models(args):
     table.add_column("", justify="right", style="dim", no_wrap=True)
     table.add_column("tools", justify="center", no_wrap=True)
     biggest = max(m["size"] for m in details) or 1
+    from . import memory
+    ram, vram = memory.room()
+    fits = (ram or 0) + (vram or 0) - memory.HEADROOM
+    oversized = False
     for m in details:
         tools = {True: "[green]✓[/]", False: "[red]✗[/]", None: "[dim]?[/]"}[m["tools"]]
         bar = "█" * max(1, round(8 * m["size"] / biggest))
+        size = _both_sizes(m["size"])
+        if ram and m["size"] > fits:
+            size += " [red]⚠[/]"
+            oversized = True
         table.add_row("[cyan]●[/]" if m["name"] == default else "", m["name"],
-                      m["params"], _both_sizes(m["size"]), bar, tools)
+                      m["params"], size, bar, tools)
     ui.console.print(table)
+    if oversized:
+        ui.console.print(f"[red]⚠[/] [dim]too big: more than this computer's memory "
+                         f"({ui.fmt_bytes(ram)}{' + ' + ui.fmt_bytes(vram) + ' GPU' if vram else ''})"
+                         ", so it swaps and can freeze the computer[/]")
     ui.console.print(f"[dim]{_disk_line(details)} · delete one with: "
                      "superserve models rm <name>[/]")
     ui.console.print("[dim]● default · chat and ask need a model with tools ✓ · "
@@ -1464,6 +1483,8 @@ def build_parser():
     add("down", cmd_down, "Stop the model server and the pi proxy.")
     add("status", cmd_status, "Show what is running and installed.")
     add("doctor", cmd_doctor, "Check the whole setup and suggest fixes.")
+    add("force-stop", cmd_force_stop, "Stop every model right away and free its memory.",
+        aliases=["unload"])
 
     p = add("models", cmd_models, "List, download and choose models.")
     msub = p.add_subparsers(dest="models_command", metavar="<action>")

@@ -689,6 +689,7 @@ SLASH_COMMANDS = {
     "/model": "show or switch the model: /model [name]",
     "/auto": "toggle asking before commands and file changes",
     "/limits": "tool limits for this chat: /limits off lifts them, /limits on restores",
+    "/forcestop": "stop the model now and free its memory (also Ctrl+K / Esc twice)",
     "/accel": "accelerated generation: /accel [regular|accelerated|turbo|workflows]",
     "/ref": "add an image from the clipboard to your next message: /ref [file|clear|list]",
     "/clear": "start a fresh conversation",
@@ -895,6 +896,7 @@ HELP_SECTIONS = [
     ("Server", [
         ("up / down", "start / stop the model server and the pi proxy"),
         ("status", "what is running and installed"),
+        ("force-stop", "stop every model right away and free its memory"),
         ("doctor", "check the whole setup and suggest fixes"),
         ("update", "update SuperServe (--check: only see if there's one)"),
     ]),

@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from . import loops, providers, tools
+from . import loops, memory, providers, tools
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 MAX_AGENT_TURNS = 12  # safety cap on number of consecutive tool-call loops
@@ -1387,16 +1387,52 @@ def _project_file(reply, history, need_code):
     return None
 
 
+_warned_big = set()  # models the user was told are too big: the next try goes ahead
+
+
 def agent_turn(*args, max_steps=MAX_AGENT_TURNS, tool_limits=None, **kwargs):
     """Run one full agent cycle (see _agent_turn). `max_steps` caps the tool
     steps (None: no cap); `tool_limits` ({"timeout", "output"}) replaces the
-    command limits for this turn's tools."""
+    command limits for this turn's tools.
+
+    A local model too big for this computer's memory raises RuntimeError the
+    first time (sending again goes ahead). While a local model works, memory
+    is watched: if it runs out, the model is force-stopped and RuntimeError
+    says so, rather than letting the computer freeze."""
+    host, model = args[0], args[1]
+    local = memory.is_local(host) and not providers.is_cloud(model)
+    if local:
+        warning = memory.too_big(host, model)
+        if warning and (host, model) not in _warned_big:
+            _warned_big.add((host, model))
+            raise RuntimeError(warning)
+    if len(args) < 6 and kwargs.get("cancel") is None:
+        kwargs["cancel"] = Cancel()  # so the watchdog can stop the reply
+    cancel = args[5] if len(args) >= 6 else kwargs["cancel"]
+
+    def out_of_memory():
+        cancel.trigger()
+        memory.force_stop(host)
+    watchdog = memory.Watchdog(out_of_memory).start() if local else None
     token = tools.LIMITS.set(tool_limits) if tool_limits is not None else None
     try:
         return _agent_turn(*args, max_steps=max_steps, **kwargs)
+    except (KeyboardInterrupt, RuntimeError, OSError):
+        if watchdog is not None and watchdog.fired:
+            raise RuntimeError(
+                "your computer was running out of memory, so SuperServe force-stopped "
+                f"{model} and unloaded it. Try a smaller model (/model)") from None
+        raise
     finally:
+        if watchdog is not None:
+            watchdog.stop()
         if token is not None:
             tools.LIMITS.reset(token)
+
+
+def force_stop_command(host, say):
+    """/forcestop: stop every local model now and free its memory."""
+    say(memory.describe(memory.force_stop(host)))
 
 
 def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats=None,
@@ -1946,6 +1982,9 @@ def _handle_slash(cmd, session, say=None):
         return
     if c == "/accel":
         _accel_command(session, rest, say)
+        return
+    if c in ("/forcestop", "/unload"):
+        force_stop_command(session.host, say)
         return
     if c in ("/limits", "/nolimits"):
         _limits_command(session, ["off"] if c == "/nolimits" else rest, say)

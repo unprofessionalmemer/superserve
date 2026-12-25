@@ -319,6 +319,32 @@ shows the current state, and `/limits on` brings the limits back. The setting
 belongs to that chat: it's kept when you resume it, and a new chat or `/clear`
 starts with the limits on. While they're off, the status bar says "no limits".
 
+#### Force stop
+
+Esc stops a reply, but the model stays loaded. A model too big for your
+computer can make it swap until it barely responds. **Force stop** ends the
+model's process at once and frees its memory (Ollama itself keeps running,
+and the next message loads the model again):
+
+- the red **■ force stop** button in the status bar while SuperServe works
+- Ctrl+K, or Esc a second time while it's stopping
+- `/forcestop` in the chat (works while it's answering too)
+- `superserve force-stop` from another terminal, when the chat isn't responding
+
+SuperServe also protects you by itself:
+
+- **Too big:** a model bigger than your memory plus the graphics card's
+  (with 2 GB to spare) isn't run: you're told its size and what fits. Sending
+  the message again runs it anyway. `superserve models` marks such models ⚠.
+- **Out of memory:** while a local model works, SuperServe watches memory
+  (Linux). If it's almost gone (or swap is nearly full and memory is low), the
+  model is force-stopped and you're told why. If memory was already short when
+  the message was sent, it waits for things to get much worse first, so a busy
+  computer isn't mistaken for a runaway model.
+
+A model server run as a system service (another user) can't have its
+processes ended: those models are asked to unload instead.
+
 #### Replies that get stuck
 
 Small models sometimes fall into a loop and write the same words over and

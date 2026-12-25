@@ -45,3 +45,26 @@ def no_model_catalogs(monkeypatch):
     in tests; a test puts in the list it wants."""
     from superserve import providers
     monkeypatch.setattr(providers, "_VISION", {"openrouter": {}, "huggingface": {}})
+
+
+HEALTHY = {"total": 16 * 1024 ** 3, "available": 8 * 1024 ** 3,
+           "swap_total": 8 * 1024 ** 3, "swap_free": 8 * 1024 ** 3}
+
+
+@pytest.fixture(autouse=True)
+def no_real_memory_guard(monkeypatch):
+    """Tests never read this computer's memory, ask the real server for model
+    sizes or loaded models, or end processes: a test sets what it needs."""
+    from superserve import memory
+
+    def refuse(pid, sig):
+        raise AssertionError(f"a test tried to end process {pid}")
+    monkeypatch.setattr(memory, "_kill", refuse)
+    monkeypatch.setattr(memory, "meminfo", lambda: dict(HEALTHY))
+    monkeypatch.setattr(memory, "model_size", lambda host, model: None)
+    monkeypatch.setattr(memory, "loaded", lambda host: [])
+    monkeypatch.setattr(memory, "runners", lambda: [])
+    monkeypatch.setattr(memory, "room", lambda: (16 * 1024 ** 3, None))
+    monkeypatch.setattr(memory, "_unload", lambda host, model, timeout=5: False)
+    from superserve import chat
+    monkeypatch.setattr(chat, "_warned_big", set())
