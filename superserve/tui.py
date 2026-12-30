@@ -24,6 +24,7 @@ import threading
 import time
 from datetime import datetime
 
+from rich.cells import cell_len
 from rich.console import Group
 from rich.table import Table
 from rich.text import Text
@@ -859,14 +860,75 @@ class PulsingBorder:
                     Region(-x, -y, 1, h), Region(w - 1 - x, -y, 1, h))
 
 
-class ConfirmScreen(PulsingBorder, ModalScreen):
+def _rows(widget):
+    """Rows a widget takes up, margins included (0 when it's hidden)."""
+    if not widget.display:
+        return 0
+    margin = widget.styles.margin
+    return widget.outer_size.height + margin.top + margin.bottom
+
+
+class FitsTerminal:
+    """A dialog that fits small terminals. Its scrolling parts shrink so the
+    buttons always stay on screen; in a short terminal the buttons go flat
+    (one row each) and hints are hidden; in a narrow one the buttons stack
+    instead of running off the right edge.
+
+    Fitting takes two passes: the first sets the shape (flat or stacked
+    buttons), the second measures what that left and caps the scrolling
+    parts to the rows that remain."""
+
+    SHORT = 20          # rows: below this the dialog goes compact
+    HEIGHT = 0.85       # the dialog's max-height, as a share of the screen
+
+    def on_resize(self, event):
+        self.call_after_refresh(self.fit)
+
+    def fit(self):
+        if not self.is_attached:
+            return
+        short = self.size.height < self.SHORT
+        self.set_class(short, "-short")
+        for row in self.query(".buttons"):
+            buttons = list(row.query(Button))
+            need = sum(max(16, cell_len(str(b.label)) + 2) + 2 for b in buttons)
+            stacked = need > row.parent.content_size.width
+            row.set_class(stacked, "-stacked")
+            for b in buttons:
+                b.compact = short or stacked
+        for box in self.query("Input, OptionList"):
+            box.compact = short   # no borders: two more rows for what's inside
+        self.call_after_refresh(self._fit_heights)
+
+    def _room(self, box, *fixed):
+        """Rows left inside `box` once the `fixed` widgets have theirs."""
+        limit = int(self.size.height * self.HEIGHT)
+        return limit - box.styles.gutter.height - sum(_rows(w) for w in fixed)
+
+    def _cap(self, widget, rows):
+        rows = max(1, rows)
+        if getattr(widget, "_fit_cap", None) != rows:
+            widget._fit_cap = rows
+            widget.styles.max_height = rows
+
+
+class ConfirmScreen(FitsTerminal, PulsingBorder, ModalScreen):
     """Asks before a command runs or a file changes."""
+
+    MOST = 30   # rows of the request shown at once, however tall the terminal
 
     BINDINGS = [
         Binding("y", "answer('yes')", "Allow"),
         Binding("n", "answer('no')", "Deny"),
         Binding("a", "answer('always')", "Always"),
         Binding("escape", "answer('no')", "Deny", show=False),
+        # The request may not all fit: these scroll it, wherever focus is.
+        Binding("up", "scroll('up')", show=False),
+        Binding("down", "scroll('down')", show=False),
+        Binding("pageup", "scroll('page_up')", show=False),
+        Binding("pagedown", "scroll('page_down')", show=False),
+        Binding("home", "scroll('home')", show=False),
+        Binding("end", "scroll('end')", show=False),
     ]
 
     def __init__(self, name, args, who=None):
@@ -880,7 +942,7 @@ class ConfirmScreen(PulsingBorder, ModalScreen):
                          id="dialog-title")
             with VerticalScroll(id="dialog-body"):
                 yield Static(self.body)
-            with Horizontal(id="dialog-buttons"):
+            with Horizontal(id="dialog-buttons", classes="buttons"):
                 # Text labels: a plain "[y]" would be read as a style tag.
                 yield Button(Text("Allow (y)"), id="yes", variant="success")
                 yield Button(Text("Deny (n)"), id="no", variant="error")
@@ -889,6 +951,16 @@ class ConfirmScreen(PulsingBorder, ModalScreen):
     def on_mount(self):
         self.query_one("#no", Button).focus()
         self.start_pulse("#dialog")
+        self.call_after_refresh(self.fit)
+
+    def _fit_heights(self):
+        body = self.query_one("#dialog-body")
+        room = self._room(self.query_one("#dialog"), self.query_one("#dialog-title"),
+                          self.query_one("#dialog-buttons"))
+        self._cap(body, min(self.MOST, room))
+
+    def action_scroll(self, how):
+        getattr(self.query_one("#dialog-body"), f"scroll_{how}")(animate=False)
 
     def on_button_pressed(self, event: Button.Pressed):
         self.dismiss(event.button.id)
@@ -1034,7 +1106,7 @@ class BorderEffect:
         return color, top, bottom
 
 
-class QuestionScreen(PulsingBorder, ModalScreen):
+class QuestionScreen(FitsTerminal, PulsingBorder, ModalScreen):
     """SuperServe asking you something: one tab per question plus a Review
     tab. Pick options with ↑ ↓ and Enter (or 1-9), or type your own answer;
     ← → or Tab move between tabs; the Review tab sends the answers."""
@@ -1061,7 +1133,8 @@ class QuestionScreen(PulsingBorder, ModalScreen):
             with ContentSwitcher(initial="q0", id="qpages"):
                 for i, q in enumerate(self.questions):
                     with Vertical(id=f"q{i}", classes="qpage"):
-                        yield Static(Text(q["question"], style="bold"), classes="qtext")
+                        with VerticalScroll(classes="qtext-box"):
+                            yield Static(Text(q["question"], style="bold"), classes="qtext")
                         if q["options"]:
                             how = ("Pick any that apply (Enter toggles)" if q["multi"]
                                    else "Pick one")
@@ -1071,17 +1144,48 @@ class QuestionScreen(PulsingBorder, ModalScreen):
                                     id=f"own{i}")
                 with Vertical(id="review", classes="qpage"):
                     yield Static(Text("Review your answers", style="bold"), classes="qtext")
-                    yield Static(id="review-body")
-                    with Horizontal(id="review-buttons"):
+                    with VerticalScroll(id="review-scroll"):
+                        yield Static(id="review-body")
+                    with Horizontal(id="review-buttons", classes="buttons"):
                         yield Button(Text("Send answers"), id="send", variant="success")
                         yield Button(Text("Cancel"), id="cancel")
             yield Static(Text("↑ ↓ choose · Enter select · 1-9 quick pick · ← → or Tab "
                               "switch tabs · Esc close without answering", style="dim"),
                          id="qhelp")
 
+    HEIGHT = 0.9
+    OPTIONS = 16    # rows of options shown at once, however tall the terminal
+
     def on_mount(self):
         self._show(0)
         self.start_pulse("#qdialog")
+
+    def _fit_heights(self):
+        room = self._room(self.query_one("#qdialog"), self.query_one("#qtabs"),
+                          self.query_one("#qhelp"))
+        if self.page == len(self.questions):
+            page = self.query_one("#review")
+            scroll = self.query_one("#review-scroll")
+            self._cap(scroll, room - sum(_rows(w) for w in page.children if w is not scroll))
+            return
+        page = self.query_one(f"#q{self.page}")
+        text = page.query_one(".qtext-box")
+        options = next(iter(page.query(OptionList)), None)
+        room -= sum(_rows(w) for w in page.children if w not in (text, options))
+        if options is None:
+            self._cap(text, room)
+            return
+        for w in (text, options):
+            room -= w.styles.margin.top + w.styles.margin.bottom
+        wants = min(self.OPTIONS, options.virtual_size.height + options.styles.gutter.height)
+        said = _rows(text.query_one(".qtext"))
+        # Both fit: show both whole. Otherwise the options keep two thirds of
+        # the room (at least 3 rows of them), and the question scrolls in
+        # what's left.
+        least = 3 + options.styles.gutter.height
+        shown = min(wants, max(least, room - said, room * 2 // 3))
+        self._cap(options, shown)
+        self._cap(text, room - shown)
 
     # -- rendering ------------------------------------------------------------
     def _answered(self, i):
@@ -1158,6 +1262,7 @@ class QuestionScreen(PulsingBorder, ModalScreen):
             else:
                 self.query_one(f"#own{self.page}", Input).focus()
         self._render_tabs()
+        self.call_after_refresh(self.fit)
 
     # -- answering ------------------------------------------------------------
     def _choose(self, i, j):
@@ -1276,6 +1381,10 @@ class SuperServeApp(App):
     #dialog-body { height: auto; max-height: 30; }
     #dialog-buttons { height: auto; margin: 1 0 0 0; align: center middle; }
     #dialog-buttons Button { margin: 0 1; }
+    .buttons.-stacked { layout: vertical; }
+    .buttons.-stacked Button { width: 100%; margin: 0; text-wrap: nowrap; text-overflow: ellipsis; }
+    .-short .buttons { margin: 0; }
+    .-short #dialog-title { margin: 0; }
     QuestionScreen { align: center middle; }
     #qdialog { width: 90%; max-width: 100; height: auto; max-height: 90%;
                border: thick $accent; background: $surface; padding: 0 1; }
@@ -1283,6 +1392,12 @@ class SuperServeApp(App):
     #qpages { height: auto; }
     .qpage { height: auto; }
     .qtext { margin: 0 0 1 0; }
+    .qtext-box { height: auto; margin: 0 0 1 0; }
+    .qtext-box .qtext { margin: 0; }
+    #review-scroll { height: auto; }
+    .-short #qtabs { margin: 0; }
+    .-short #qhelp { display: none; }
+    .-short .qtext-box, .-short #qdialog OptionList { margin: 0; }
     .qhow { margin: 0; }
     #qdialog OptionList { height: auto; max-height: 16; margin: 0 0 1 0; }
     #qdialog Input { margin: 0 0 1 0; }
