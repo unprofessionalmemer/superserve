@@ -916,7 +916,7 @@ HELP_SECTIONS = [
         ("config", "show settings;  config set <key> <value>"),
     ]),
     ("Setup & pi", [
-        ("setup", "install Ollama, download the model, set up pi"),
+        ("setup", "install Ollama, download the models, set up pi"),
         ("pi install", "point the pi coding agent at SuperServe"),
         ("proxy start / stop", "the tool-call proxy pi talks to"),
     ]),

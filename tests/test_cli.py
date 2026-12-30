@@ -347,3 +347,63 @@ def test_setup_on_a_mac_without_homebrew_points_at_the_app(monkeypatch, capsys):
     monkeypatch.setattr(cli.os.path, "isfile", lambda p: False)
     assert cli.install_ollama_locally() is False
     assert "ollama.com/download" in capsys.readouterr().out
+
+
+# -- the models SuperServe comes with --------------------------------------------------
+def _setup(monkeypatch, installed, fail=()):
+    import subprocess
+    pulls = []
+
+    def run(cmd, capture=False, check=True):
+        pulls.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 1 if cmd[-1] in fail else 0)
+    monkeypatch.setattr(cli, "cmd_instance_has_ollama", lambda: True)
+    monkeypatch.setattr(cli, "ensure_server", lambda: None)
+    monkeypatch.setattr(cli, "list_models", lambda: list(installed))
+    monkeypatch.setattr(cli, "_run", run)
+    for name in ("cmd_pi_install", "cmd_serve", "cmd_doctor"):
+        monkeypatch.setattr(cli, name, lambda args: None)
+    return pulls
+
+
+def test_setup_downloads_ornith_and_mimo(monkeypatch, capsys):
+    from superserve import config
+    pulls = _setup(monkeypatch, installed=[])
+    cli.main(["setup"])
+    assert pulls == ["ornith:9b", "mimo-v2.6"]
+    assert config.get("model") == "ornith:9b"
+
+
+def test_setup_skips_what_is_there(monkeypatch, capsys):
+    pulls = _setup(monkeypatch, installed=["ornith:9b", "mimo-v2.6:latest"])
+    cli.main(["setup"])
+    assert pulls == [] and capsys.readouterr().out.count("already downloaded") == 2
+
+
+def test_setup_with_another_model_and_a_failed_helper(monkeypatch, capsys):
+    from superserve import config
+    pulls = _setup(monkeypatch, installed=[], fail={"mimo-v2.6"})
+    cli.main(["setup", "-m", "qwen2.5-coder:7b"])
+    assert pulls == ["qwen2.5-coder:7b", "mimo-v2.6"]
+    out = " ".join(capsys.readouterr().out.split())
+    assert "the chat works without it" in out and config.get("model") == "qwen2.5-coder:7b"
+
+
+def test_cloud_helpers_need_no_download(monkeypatch):
+    from superserve import config
+    config.set_value("helper_model", "openai/gpt-5-mini")
+    config.set_value("vision_model", "openai/gpt-5-mini")
+    assert cli.standard_models() == ["ornith:9b"]
+
+
+def test_doctor_checks_the_helpers_model(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "cmd_instance_has_ollama", lambda: True)
+    monkeypatch.setattr(cli, "is_ollama_running", lambda: True)
+    monkeypatch.setattr(cli, "is_proxy_running", lambda: False)
+    monkeypatch.setattr(cli, "model_details", lambda: [
+        {"name": "ornith:9b", "size": 1, "params": "9B", "tools": True}])
+    for name in ("_context_row", "_keys_row", "_search_row"):
+        monkeypatch.setattr(cli, name, lambda *a: None)
+    cli.cmd_doctor(None)
+    out = " ".join(capsys.readouterr().out.split())
+    assert "helper model" in out and "superserve models pull mimo-v2.6" in out

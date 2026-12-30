@@ -568,6 +568,10 @@ def cmd_doctor(args):
         if model in details and details[model]["tools"] is False:
             ui.check_row(t, False, "tool support", f"{model} can't use tools",
                          "pick a tool-capable model: superserve models")
+        for name in standard_models(model)[1:]:
+            ui.check_row(t, _have(name, details), "helper model",
+                         f"{name} (helpers and reading images)",
+                         f"superserve models pull {name}")
     else:
         ui.check_row(t, None, "default model", f"{model} (start the server to check it)")
     _context_row(ui, t, running)
@@ -1079,19 +1083,46 @@ def cmd_pull(args):
     cmd_models_pull(args)
 
 
+def standard_models(model=None):
+    """The models SuperServe comes with: the chat model (ornith:9b unless
+    another is chosen) and the one helpers and image reading use (mimo-v2.6
+    unless the settings name another). Cloud models need no download."""
+    names = [model or config.get("model"), config.get("helper_model"),
+             config.get("vision_model")]
+    out = []
+    for name in names:
+        if name and not providers.is_cloud(name) and name not in out:
+            out.append(name)
+    return out
+
+
+def _have(name, installed):
+    """Whether `name` is among the installed models (":latest" may be left off)."""
+    return name in installed or (":" not in name and f"{name}:latest" in installed)
+
+
 def cmd_setup(args):
-    """One-shot setup: install backend, pull model, write pi integration."""
+    """One-shot setup: install backend, pull the standard models, write pi integration."""
     model = _model(args)
     ui = _ui()
     ui.console.print("[bold]Setting up SuperServe[/]")
     if not cmd_instance_has_ollama() and not cmd_install(args):
         raise SystemExit(1)
     ensure_server()
-    if model not in list_models():
-        ui.console.print(f"Downloading {model} …")
-        _run(["ollama", "pull", model], check=False)
-    else:
-        ui.console.print(f"[green]✓[/] {model} already downloaded")
+    installed = list_models()
+    for name in standard_models(model):
+        if _have(name, installed):
+            ui.console.print(f"[green]✓[/] {name} already downloaded")
+            continue
+        ui.console.print(f"Downloading {name} …")
+        if _run(["ollama", "pull", name], check=False).returncode != 0:
+            if name == model:
+                ui.console.print(f"[red]✗ couldn't download {name}[/] [dim](try again with: "
+                                 f"superserve models pull {name})[/]")
+            else:
+                ui.console.print(f"[yellow]couldn't download {name}[/] [dim](helpers and "
+                                 "images need it; the chat works without it. Try again "
+                                 f"with: superserve models pull {name})[/]")
     config.set_value("model", model)
     cmd_pi_install(args)
     cmd_serve(args)

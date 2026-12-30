@@ -3,19 +3,21 @@
 # Ollama and a coding model are present, and configures pi.
 #
 # Usage:
-#   ./install.sh                  # default model qwen2.5-coder:7b
+#   ./install.sh                  # ornith:9b to chat, mimo-v2.6 for helpers and images
 #   MODEL=qwen2.5-coder:14b ./install.sh
+#   HELPER_MODEL= ./install.sh    # skip the helpers' model
 #
 # Ollama is installed user-locally under ~/.SuperServe/.ollama on Linux so it
 # works without a root/sudo terminal, and with Homebrew on macOS.
 set -euo pipefail
 
-MODEL="${MODEL:-qwen2.5-coder:7b}"
+MODEL="${MODEL:-ornith:9b}"
+HELPER_MODEL="${HELPER_MODEL-mimo-v2.6}"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOCAL_BIN="${SELF_DIR}/.ollama/bin/ollama"
 
 echo "=== SuperServe installer ==="
-echo "Model: ${MODEL}"
+echo "Model: ${MODEL}${HELPER_MODEL:+ (helpers and images: ${HELPER_MODEL})}"
 echo "Project dir: ${SELF_DIR}"
 
 ensure_ollama() {
@@ -46,6 +48,11 @@ echo "Starting Ollama server..."
 
 echo "Pulling model ${MODEL}..."
 "${SELF_DIR}/bin/superserve" models pull "${MODEL}"
+if [[ -n "${HELPER_MODEL}" && "${HELPER_MODEL}" != "${MODEL}" ]]; then
+  echo "Pulling model ${HELPER_MODEL} (helpers and images)..."
+  "${SELF_DIR}/bin/superserve" models pull "${HELPER_MODEL}" \
+    || echo "Couldn't download ${HELPER_MODEL}; the chat works without it. Later: superserve models pull ${HELPER_MODEL}"
+fi
 
 echo
 echo "=== Writing pi integration ==="

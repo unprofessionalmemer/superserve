@@ -89,7 +89,7 @@ function setUp() {
   }
   const first = installed === null;
   fs.writeFileSync(stamp, wanted + "\n");
-  process.stderr.write(first ? "Done. Run `superserve setup` once to download Ollama and a model.\n\n"
+  process.stderr.write(first ? "Done. Run `superserve setup` once to download Ollama and its models.\n\n"
                              : "Done.\n\n");
 }
 

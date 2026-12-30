@@ -43,7 +43,7 @@ From GitHub, using npm (it sets up its own Python environment on first run):
 
 ```bash
 npm install -g github:unprofessionalmemer/superserve
-superserve setup       # once: download Ollama and a model, set up pi
+superserve setup       # once: download Ollama and the models, set up pi
 superserve             # chat with the agent in the current folder
 ```
 
@@ -61,6 +61,12 @@ From source:
 git clone git@github.com:unprofessionalmemer/superserve.git ~/.SuperServe
 cd ~/.SuperServe && ./install.sh
 ```
+
+Setup downloads the two models SuperServe comes with (about 12 GB together):
+**ornith:9b** to chat and code, and **mimo-v2.6** for accelerated generation's
+helpers and for reading images. `superserve setup -m <model>` picks another
+chat model; `MODEL=...` does the same for `./install.sh`, and `HELPER_MODEL=`
+(empty) skips the second model.
 
 `superserve` is on your `PATH`, so run it from whichever project you're working
 in. The chat starts the model server by itself if it isn't running.
