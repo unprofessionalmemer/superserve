@@ -702,11 +702,11 @@ def _mix(a, b, t):
 
 
 class BorderEffect:
-    """The input box border from accelgen's editor effect.
+    """The lines above and below the input box, from accelgen's editor effect.
 
     Colored by the speed profile. Idle in an accelerated profile, a gradient
-    between the profile color and a darker shade scrolls along the top edge;
-    while SuperServe works, a bright highlight sweeps along it. Idle/working
+    between the profile color and a darker shade scrolls along both lines;
+    while SuperServe works, a bright highlight sweeps along them. Idle/working
     and profile changes crossfade over TRANSITION seconds instead of snapping."""
 
     FRAME = 0.07
@@ -757,7 +757,8 @@ class BorderEffect:
         return work if self.blend >= 1 else _mix(idle, work, self.blend)
 
     def frame(self, width, working):
-        """Advance one frame: (border color, top-edge Text, bottom label Text)."""
+        """Advance one frame: (color, top line Text, bottom line Text). The
+        bottom line carries the profile's label at its right end."""
         now = time.monotonic()
         step = (now - self.last) / self.TRANSITION
         self.last = now
@@ -769,13 +770,22 @@ class BorderEffect:
         self.blend = self._toward(self.blend, 1.0 if working else 0.0, step)
         self.dirty = False
         color = _hex(self.base)
-        top = Text()
         if self.idle_amount > 0 or self.blend > 0:
-            for i in range(width):
-                top.append("━", style=_hex(self.column(i)))
+            styles = [_hex(self.column(i)) for i in range(width)]
         else:
-            top.append("━" * width, style=color)
-        bottom = Text(f" ⚡ {self.label} ", style=f"bold {color}") if self.label else Text("")
+            styles = [color] * width
+        top = Text()
+        for style in styles:
+            top.append("━", style=style)
+        label = f" ⚡ {self.label} " if self.label and width > len(self.label) + 8 else ""
+        bottom = Text()
+        start = max(width - len(label) - 1, 0) if label else width
+        for style in styles[:start]:
+            bottom.append("━", style=style)
+        if label:
+            bottom.append(label, style=f"bold {color}")
+            for style in styles[start + len(label):]:
+                bottom.append("━", style=style)
         return color, top, bottom
 
 
@@ -1003,8 +1013,8 @@ class SuperServeApp(App):
     #hints { height: auto; color: $text-muted; padding: 0 1; display: none; }
     #hints.shown { display: block; }
     ChatInput { height: auto; max-height: 9; padding: 0 1; background: transparent;
-                border-bottom: heavy #8a8a8a; border-subtitle-align: right; }
-    #edge { height: 1; }
+                }
+    #edge, #edge-bottom { height: 1; }
     #refs { height: auto; padding: 0 1; color: $text-muted; }
     #refs.empty { display: none; }
     #replying { height: auto; max-height: 4; padding: 0 1; color: $text-muted; }
@@ -1104,6 +1114,7 @@ class SuperServeApp(App):
             yield Static(id="hints")
             yield Static(id="edge")
             yield ChatInput(self.history, id="input")
+            yield Static(id="edge-bottom")
         with Horizontal(id="statusbar"):
             yield Static(id="status-left")
             yield Static(id="force")
@@ -1482,7 +1493,7 @@ class SuperServeApp(App):
         self.refresh_details()
 
     def _paint_border(self):
-        width = self.input.size.width
+        width = self._w("edge").size.width or self.input.size.width
         if width != getattr(self, "_edge_width", None):
             # The window or the side panel changed size: the line must follow.
             self._edge_width = width
@@ -1491,8 +1502,7 @@ class SuperServeApp(App):
             return
         color, top, bottom = self.border.frame(width, self.running)
         self._w("edge").update(top)
-        self.input.styles.border_bottom = ("heavy", color)
-        self.input.border_subtitle = bottom
+        self._w("edge-bottom").update(bottom)
 
     def _profile_changed(self):
         prof = accel.profile(self.session.profile)

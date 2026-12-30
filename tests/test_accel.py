@@ -444,7 +444,7 @@ def test_border_effect_states():
     from superserve.tui import BorderEffect
     regular = BorderEffect("#8a8a8a", gradient=False)
     color, top, bottom = regular.frame(20, working=False)
-    assert color == "#8a8a8a" and top.plain == "━" * 20 and bottom.plain == ""
+    assert color == "#8a8a8a" and top.plain == bottom.plain == "━" * 20
     assert not regular.needs_frame(False)          # settled: no repainting
     assert regular.needs_frame(True)               # working: animate
 
@@ -452,7 +452,9 @@ def test_border_effect_states():
     _, top, bottom = accel_fx.frame(40, working=False)
     colors = {s.style for s in top.spans}
     assert len(colors) > 5                         # a gradient, not a flat line
-    assert "accelerated" in bottom.plain and accel_fx.needs_frame(False)
+    assert bottom.plain.endswith(" ⚡ accelerated ━") and len(bottom.plain) == 40
+    assert len({s.style for s in bottom.spans}) > 5    # the bottom animates too
+    assert accel_fx.needs_frame(False)
 
     regular.retarget("#e13e0a", gradient=True, label="turbo")
     regular.last -= 0.1

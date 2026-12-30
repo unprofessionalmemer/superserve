@@ -804,16 +804,31 @@ def test_long_selections_are_cut_short_in_the_line():
     assert tui.elaborated("just a message") is None
 
 
-def test_input_edge_follows_the_window_size():
-    def edge(app):
-        return len(app.query_one("#edge").content.plain)
+def test_input_lines_follow_the_window_size():
+    def lines(app):
+        return {len(app.query_one(f"#{n}").content.plain) for n in ("edge", "edge-bottom")}
 
     async def t(pilot, app):
         await pilot.pause(0.3)
-        assert edge(app) == app.input.size.width
-        small = edge(app)
+        assert lines(app) == {120}  # the whole width, like the box
         await pilot.resize_terminal(260, 50)  # maximized
-        await _until(pilot, lambda: edge(app) == app.input.size.width > small)
+        await _until(pilot, lambda: lines(app) == {260})
         await pilot.resize_terminal(90, 30)
-        await _until(pilot, lambda: edge(app) == app.input.size.width < small)
+        await _until(pilot, lambda: lines(app) == {90})
     _run([], t, size=(120, 40))
+
+
+def test_both_input_lines_animate_while_working():
+    def colors(app, name):
+        return len({s.style for s in app.query_one(f"#{name}").content.spans})
+
+    async def t(pilot, app):
+        await _send(pilot, app, "write forever")
+        await _until(pilot, lambda: app.state == "stream")
+        await pilot.pause(0.3)
+        assert colors(app, "edge") > 3 and colors(app, "edge-bottom") > 3
+        assert app.query_one("#edge").content.spans == \
+            app.query_one("#edge-bottom").content.spans
+        await pilot.press("escape")
+        await _until(pilot, lambda: not app.running)
+    _run([SlowStream()], t)
