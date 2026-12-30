@@ -1444,7 +1444,7 @@ class SuperServeApp(App):
                     _, name, args, holder = event
                     self.set_state("confirm")
 
-                    def answered(answer, holder=holder):
+                    def answered(answer, holder=holder, name=name):
                         holder["answer"] = answer
                         holder["done"].set()
                         self.set_state("wait", f"running {name}")
@@ -1874,9 +1874,10 @@ class SuperServeApp(App):
         except KeyboardInterrupt:
             del session.history[before:]  # forget the interrupted exchange
             out.line("⏹ stopped")
-        except RuntimeError as e:
+        except Exception as e:  # noqa: BLE001 - a broken reply mustn't close the app
             del session.history[before:]
-            self.events.append(("note", f"⚠ {e}", None))
+            text = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
+            self.events.append(("note", f"⚠ {text}", None))
         finally:
             self.events.append(("end",))
             self.running = False

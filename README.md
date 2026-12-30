@@ -306,7 +306,8 @@ tells you the command to run yourself.
 
 So that a confused model can't loop forever, one message gets at most 12 tool
 steps, a command may run for 120 seconds, and 32,000 characters of a command's
-output are passed back to the model. For long jobs (big builds, test suites,
+output are passed back to the model (a long file is read in parts of that size
+too). For long jobs (big builds, test suites,
 migrations), `/limits off` (or `/nolimits`) lifts them for the current chat:
 
 - no cap on tool steps per message

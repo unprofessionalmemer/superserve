@@ -7,6 +7,7 @@ results back, and streams the final answer.
 """
 
 import html
+import http.client
 import itertools
 import json
 import os
@@ -189,6 +190,29 @@ def _open(url, payload, headers=None, provider=None):
             raise RuntimeError(f"Could not reach {providers.label(provider)} ({e.reason}). "
                                "Check your internet connection.") from e
         raise RuntimeError(f"Could not reach {url} ({e.reason}). Run `superserve up`.") from e
+    except (OSError, http.client.HTTPException) as e:
+        # The server closed the connection or stopped answering (it crashed,
+        # was stopped, or its model ran out of memory).
+        raise RuntimeError(_lost(e, provider)) from e
+
+
+def _lost(error, provider=None):
+    """What to tell the user when the connection to the model breaks."""
+    who = providers.label(provider) if provider else "the model server"
+    if isinstance(error, TimeoutError):
+        return f"{who} stopped answering (no reply for 15 minutes), so the reply was dropped"
+    hint = "" if provider else (": it may have crashed or run out of memory. Run "
+                                "`superserve status` to check, `superserve up` to start it")
+    return f"lost the connection to {who} mid-reply ({error or type(error).__name__}){hint}"
+
+
+def _event_error(event):
+    """The error message in a streamed event, or None. Ollama sends one when
+    the model fails partway ("model runner has unexpectedly stopped")."""
+    err = event.get("error")
+    if not err:
+        return None
+    return (err.get("message") or json.dumps(err)) if isinstance(err, dict) else str(err)
 
 
 def _sse_events(resp):
@@ -426,6 +450,12 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
             for event in _sse_events(resp):
                 if cancel:
                     cancel.check()
+                problem = _event_error(event)
+                if problem:
+                    if cancel and cancel.is_set():
+                        raise KeyboardInterrupt
+                    who = providers.label(provider) if provider else "the model server"
+                    raise RuntimeError(f"{who} reported an error: {problem}")
                 if event.get("usage"):
                     stats["usage"] = event["usage"]
                     stats["timings"] = event.get("timings")
@@ -460,10 +490,10 @@ def _stream_chat(url, payload, on_text=None, on_hold=None, on_progress=None, can
                         looped = "call"
                 if looped:
                     break  # leaving the `with` closes the stream, which stops the model
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException) as e:
             if cancel and cancel.is_set():
                 raise KeyboardInterrupt
-            raise
+            raise RuntimeError(_lost(e, provider)) from e
     if looped:
         stats["ended"] = _time.monotonic()
         if cancel:
@@ -1548,7 +1578,10 @@ def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats
                                           ". Start a new chat (Ctrl+L) to go on"), "dim")
             if saved:
                 continue
-            return response["choices"][0]["message"].get("content") or ""
+            content = response["choices"][0]["message"].get("content") or ""
+            if content:
+                history.append({"role": "assistant", "content": content})
+            return content
         if not calls:
             content = response["choices"][0]["message"].get("content") or ""
             if not content.strip() and (response.get("_reasoned") or nudged):
@@ -2367,10 +2400,11 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
             out.end()  # Ctrl+C is back to normal here; end() just tidies up
             ui.console.print("  [dim]⏹ stopped[/]")
             del session.history[before:]  # forget the interrupted exchange
-        except RuntimeError as e:
+        except Exception as e:  # noqa: BLE001 - a broken reply mustn't end the chat
             out.end()
             from rich.markup import escape
-            ui.console.print(f"  [red]⚠ {escape(str(e))}[/]")
+            text = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
+            ui.console.print(f"  [red]⚠ {escape(text)}[/]")
             del session.history[before:]  # drop the message so it can be retried
         title.current().set(None)
         session.save()

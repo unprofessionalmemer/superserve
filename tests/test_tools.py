@@ -316,3 +316,49 @@ def test_full_paths_to_su_sudo_and_doas_are_refused(tmp_path):
     for command in ("echo /usr/bin/sudoku", "ls /usr/bin/subl 2>/dev/null; echo ok",
                     "echo summary"):
         assert not tools._bash({"command": command}).startswith("Error: not run:"), command
+
+
+# ---- line ends, odd bytes, exit codes, long files ----
+
+def test_edit_and_write_keep_windows_line_ends(tmp_path):
+    f = tmp_path / "crlf.txt"
+    f.write_bytes(b"line1\r\nline2\r\nline3\r\n")
+    ok, out = tools.run_tool("edit", {"path": str(f), "old_text": "line2\nline3",
+                                      "new_text": "LINE2\nLINE3\nline4"})
+    assert ok and "Edited" in out
+    assert f.read_bytes() == b"line1\r\nLINE2\r\nLINE3\r\nline4\r\n"
+    tools.run_tool("write", {"path": str(f), "content": "a\nb\n"})
+    assert f.read_bytes() == b"a\r\nb\r\n"
+
+
+def test_unix_line_ends_stay_unix(tmp_path):
+    f = tmp_path / "lf.txt"
+    f.write_bytes(b"one\ntwo\n")
+    tools.run_tool("edit", {"path": str(f), "old_text": "two", "new_text": "2"})
+    assert f.read_bytes() == b"one\n2\n"
+
+
+def test_commands_may_print_any_bytes(tmp_path):
+    (tmp_path / "latin1.txt").write_bytes(b"caf\xe9\n")
+    ok, out = tools.run_tool("bash", {"command": f"cat {tmp_path}/latin1.txt; echo done"})
+    assert ok and "caf\ufffd" in out and "done" in out
+
+
+def test_a_failing_command_says_its_exit_code():
+    ok, out = tools.run_tool("bash", {"command": "echo oops; exit 3"})
+    assert out == "oops\n\n(exit code 3)"
+    assert tools.run_tool("bash", {"command": "echo fine"})[1] == "fine\n"
+
+
+def test_long_files_are_read_in_parts(tmp_path):
+    f = tmp_path / "big.txt"
+    f.write_text("".join(f"line {i:06d} " + "x" * 90 + "\n" for i in range(20_000)))
+    ok, out = tools.run_tool("read", {"path": str(f)})
+    assert len(out) < 33_000 and "Read on with offset=" in out
+    stop = int(out.rsplit("offset=", 1)[1].split(",")[0])
+    ok, more = tools.run_tool("read", {"path": str(f), "offset": stop, "limit": "2"})
+    assert f"line {stop - 1:06d}" in more and f"line {stop:06d}" in more
+    assert "more lines" in more
+    ok, tail = tools.run_tool("read", {"path": str(f), "limit": -1})
+    assert "line 019999" in tail and "line 019998" not in tail
+    assert "only 20000 lines" in tools.run_tool("read", {"path": str(f), "offset": 99999})[1]

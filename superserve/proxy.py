@@ -30,6 +30,7 @@ import re
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 DEFAULT_PORT = 11435
@@ -55,36 +56,47 @@ def _candidate_json(text):
     return text.strip()
 
 
-def looks_like_tool_call(text):
+def _load_call(candidate):
+    """The JSON object in candidate, or None. A tool call cut short by one
+    closing brace is still taken if it already has its name and arguments."""
+    try:
+        return json.loads(candidate)
+    except ValueError:
+        pass
+    if '"name"' in candidate and any(f'"{k}"' in candidate
+                                     for k in ("arguments", "parameters", "args")):
+        try:
+            return json.loads(candidate + "}")
+        except ValueError:
+            return None
+    return None
+
+
+def looks_like_tool_call(text, tool_names=None):
+    """Whether the reply is a tool call written as text. It must end with the
+    call (prose may come before it, not after: then it's an answer showing an
+    example), and with `tool_names` (what the request offered) name one."""
     candidate = _candidate_json(text)
     if not candidate:
         return False
     if not (candidate.startswith("{") and candidate.endswith("}")):
         return False
-    try:
-        obj = json.loads(candidate)
-    except Exception:
-        # A partial JSON tool call (truncated) may still be actionable if it
-        # already carries the name and at least a partial arguments object.
-        if '"name"' in candidate and ('"arguments"' in candidate or '"parameters"' in candidate or '"args"' in candidate):
-            try:
-                obj = json.loads(candidate + "}")
-            except Exception:
-                return False
-        else:
-            return False
+    if not _CODE_FENCE.match(text) and text[text.rfind("}") + 1:].strip() not in ("", "```"):
+        return False
+    obj = _load_call(candidate)
     return (
         isinstance(obj, dict)
         and isinstance(obj.get("name"), str)
         and ("arguments" in obj or "parameters" in obj or "args" in obj)
+        and (not tool_names or obj["name"] in tool_names)
     )
 
 
 def parse_tool_call(text):
     candidate = _candidate_json(text)
-    if candidate is None:
+    obj = _load_call(candidate) if candidate is not None else None
+    if not isinstance(obj, dict) or "name" not in obj:
         raise ValueError(f"not a tool call: {text!r}")
-    obj = json.loads(candidate)
     name = obj["name"]
     raw = obj.get("arguments") or obj.get("parameters") or obj.get("args") or {}
     if isinstance(raw, (dict, list)):
@@ -94,7 +106,7 @@ def parse_tool_call(text):
     return name, args_json
 
 
-def rewrite_tool_response(body):
+def rewrite_tool_response(body, tool_names=None):
     """Move an inline JSON tool call in a non-stream OpenAI response into
     message.tool_calls. Returns (body, changed). Does nothing if unchanged."""
     try:
@@ -105,7 +117,7 @@ def rewrite_tool_response(body):
     if message.get("tool_calls"):
         return body, False
     content = message.get("content")
-    if not looks_like_tool_call(content):
+    if not looks_like_tool_call(content, tool_names):
         return body, False
     try:
         name, args_json = parse_tool_call(content)
@@ -128,6 +140,15 @@ def _forward(method, url, body, headers):
     try:
         with urllib_request.urlopen(req, timeout=900) as resp:
             return resp.status, dict(resp.headers), resp.read()
+    except urllib_error.HTTPError as e:
+        # Pass the server's own answer on ("model not found", ...).
+        try:
+            body = e.read()
+        except Exception:
+            body = b""
+        if not body:
+            body = json.dumps({"error": {"message": str(e), "type": "upstream_error"}}).encode()
+        return e.code, {"Content-Type": "application/json"}, body
     except Exception as e:
         err = json.dumps({"error": {"message": str(e), "type": "proxy_error"}}).encode()
         return 502, {"Content-Type": "application/json"}, err
@@ -222,6 +243,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         except Exception:
             req_obj = {}
         want_stream = bool(req_obj.get("stream"))
+        tools = req_obj.get("tools") if isinstance(req_obj, dict) else None
+        tool_names = {((t or {}).get("function") or {}).get("name")
+                      for t in tools or [] if isinstance(t, dict)} - {None} or None
 
         out_headers = {
             "Content-Type": "application/json",
@@ -237,19 +261,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         # Parse the upstream response. It may be a JSON body or an SSE stream.
         if want_stream:
-            self._respond_stream_with_tool_rewrite(resp)
+            self._respond_stream_with_tool_rewrite(resp, tool_names)
         else:
             try:
                 obj = json.loads(resp)
             except Exception:
                 self._respond(200, resp, "application/json")
                 return
-            obj, changed = rewrite_tool_response(obj)
+            obj, changed = rewrite_tool_response(obj, tool_names)
             if changed:
                 resp = json.dumps(obj).encode()
             self._respond(status, resp, "application/json")
 
-    def _respond_stream_with_tool_rewrite(self, sse_bytes):
+    def _respond_stream_with_tool_rewrite(self, sse_bytes, tool_names=None):
         """Parse an SSE stream, buffer content, and rewrite a tool call if present."""
         chunks = []          # data lines as bytes (without leading "data: ")
         content_parts = []
@@ -280,11 +304,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
             chunks.append((obj, data))
 
         text = "".join(content_parts)
-        sys.stderr.write(f"[proxy] stream content len={len(text)} text={text[:200]!r} tool={looks_like_tool_call(text)}\n")
-        if looks_like_tool_call(text):
+        is_call = looks_like_tool_call(text, tool_names)
+        sys.stderr.write(f"[proxy] stream content len={len(text)} tool={is_call}\n")
+        out = None
+        if is_call:
             sys.stderr.write("[proxy] rewriting stream as tool call\n")
-            out = rebuild_tool_stream(chunks, model_name, text)
-        else:
+            try:
+                out = rebuild_tool_stream(chunks, model_name, text)
+            except ValueError:
+                out = None  # not a call after all: pass the text on as it is
+        if out is None:
             # Ordinary text: replay original data lines verbatim.
             out = b""
             for obj, data in chunks:

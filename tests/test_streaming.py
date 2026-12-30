@@ -208,3 +208,84 @@ def test_tool_calls_still_work_after_thinking():
             {"content": '{"name": "read", "arguments": {"path": "a.py"}}'})):
         resp = chat._stream_chat("http://h", {}, on_text=lambda t: None)
     assert resp["_calls"][0][0] == "read" and reason == "read it"
+
+
+# ---- the connection breaking, and errors in the stream ----
+
+import http.client  # noqa: E402
+
+
+class _Dies:
+    def __init__(self, error):
+        self.error = error
+
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+    def __iter__(self):
+        yield f'data: {json.dumps({"choices": [{"delta": {"content": "Hi "}}]})}\n'.encode()
+        raise self.error
+
+
+@pytest.mark.parametrize("error, says", [
+    (ConnectionResetError(104, "Connection reset by peer"), "lost the connection"),
+    (http.client.IncompleteRead(b""), "lost the connection"),
+    (TimeoutError("timed out"), "stopped answering"),
+])
+def test_a_broken_connection_is_a_clear_error(error, says):
+    with mock.patch.object(chat, "_open", lambda url, payload: _Dies(error)):
+        with pytest.raises(RuntimeError, match=says):
+            chat._stream_chat("http://h", {}, lambda t: None)
+
+
+def test_a_broken_connection_while_stopping_is_just_a_stop():
+    cancel = chat.Cancel()
+    cancel.trigger()
+    cancel.check = lambda: None  # stopping, but the reader hasn't noticed yet
+    with mock.patch.object(chat, "_open", lambda url, payload: _Dies(ConnectionResetError())):
+        with pytest.raises(KeyboardInterrupt):
+            chat._stream_chat("http://h", {}, lambda t: None, cancel=cancel)
+
+
+def test_opening_a_dropped_connection_is_a_clear_error():
+    def refuse(req, timeout=None):
+        raise http.client.RemoteDisconnected("Remote end closed connection")
+    with mock.patch.object(chat.urllib.request, "urlopen", refuse):
+        with pytest.raises(RuntimeError, match="lost the connection"):
+            chat._open("http://h/v1/chat/completions", {})
+
+
+def test_an_error_in_the_stream_is_reported():
+    events = _sse({"choices": [{"delta": {"content": ""}}]},
+                  {"error": {"message": "model runner has unexpectedly stopped"}})
+    with mock.patch.object(chat, "_open", lambda url, payload: events):
+        with pytest.raises(RuntimeError, match="reported an error: model runner has"):
+            chat._stream_chat("http://h", {}, lambda t: None)
+
+
+def test_a_reply_cut_off_by_a_full_window_is_kept():
+    events = _sse({"choices": [{"delta": {"content": "Part one..."}}]},
+                  {"choices": [{"delta": {}, "finish_reason": "length"}]})
+    history = [{"role": "user", "content": "write an essay"}]
+    with mock.patch.object(chat, "_open", lambda url, payload: events):
+        assert chat.agent_turn("http://h", "m", history) == "Part one..."
+    assert history[-1] == {"role": "assistant", "content": "Part one..."}
+
+
+def test_inline_chat_goes_on_after_a_broken_connection(monkeypatch, capsys):
+    from superserve import ui
+    lines = iter(["hi", "again"])
+
+    class Prompt:
+        def prompt(self, message):
+            try:
+                return next(lines)
+            except StopIteration:
+                raise EOFError
+    monkeypatch.setattr(ui, "make_prompt", lambda path, toolbar: Prompt())
+    monkeypatch.setattr(chat, "model_runtime", lambda host, model: None)
+    replies = [_Dies(ConnectionResetError(104, "reset")), _text_chunks("Back.")]
+    with mock.patch.object(chat, "_open", lambda url, payload: replies.pop(0)):
+        chat.chat_loop("m", host="http://h")
+    out = capsys.readouterr().out
+    assert "lost the connection" in out and "Back." in out

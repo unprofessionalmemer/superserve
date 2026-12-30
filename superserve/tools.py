@@ -52,12 +52,15 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "read",
-            "description": "Read a text file and return its contents.",
+            "description": "Read a text file and return its contents. A long file comes "
+                           "in parts: read the rest with offset.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "limit": {"type": "integer", "description": "max lines to read (optional)"},
+                    "offset": {"type": "integer",
+                               "description": "line to start at, counting from 1 (optional)"},
                 },
                 "required": ["path"],
             },
@@ -549,7 +552,8 @@ def _bash(args):
            "PATH": _shim_dir() + os.pathsep + os.environ.get("PATH", "")}
     try:
         proc = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                encoding="utf-8", errors="replace",  # any bytes at all
                                 cwd=os.getcwd(), env=env, start_new_session=True)
     except (FileNotFoundError, NotADirectoryError) as e:
         return f"Error: {e}"
@@ -570,12 +574,22 @@ def _bash(args):
         if sign in out:
             out += f"\n({hint})"
             break
+    if out and proc.returncode:
+        out += f"\n(exit code {proc.returncode})"  # so a failure is clear from the result
     return out or f"(exit code {proc.returncode})"
+
+
+def _whole(value):
+    """A whole number from a model's argument ("10" counts too), else None."""
+    try:
+        return int(str(value).strip()) if value is not None and str(value).strip() else None
+    except ValueError:
+        return None
 
 
 def _read(args):
     path = os.path.expanduser(args.get("path", ""))
-    limit = args.get("limit")
+    limit, offset = _whole(args.get("limit")), _whole(args.get("offset"))
     p = Path(path)
     if not p.exists():
         return f"Error: no such file: {path}"
@@ -585,14 +599,28 @@ def _read(args):
         data = p.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
         return f"Error reading {path}: {e}"
-    if isinstance(limit, int) and limit != 0:
-        lines = data.splitlines()
-        if limit > 0:
-            data = "\n".join(lines[:limit])
-            if len(lines) > limit:
-                data += f"\n...(truncated, {len(lines) - limit} more lines)"
-        else:
-            data = "\n".join(lines[limit:])
+    lines = data.splitlines()
+    first = offset - 1 if isinstance(offset, int) and offset > 1 else 0
+    if first >= len(lines) and lines:
+        return f"Error: {path} has only {len(lines)} lines."
+    if isinstance(limit, int) and limit < 0 and not first:
+        first = max(len(lines) + limit, 0)  # the last lines
+        limit = None
+    end = first + limit if isinstance(limit, int) and limit > 0 else len(lines)
+    budget = command_limits()[1]  # like a command's output: one file can't fill the context
+    shown, size = [], 0
+    for line in lines[first:end]:
+        size += len(line) + 1
+        if size > budget and shown:
+            break
+        shown.append(line[:budget])
+    data = "\n".join(shown)
+    stop = first + len(shown)
+    if stop < end:
+        data += (f"\n...(stopped at line {stop} of {len(lines)}: too long to read at once. "
+                 f"Read on with offset={stop + 1}, or look for the part you need with grep)")
+    elif stop < len(lines):
+        data += f"\n...(truncated, {len(lines) - stop} more lines)"
     return f"{path}:\n{data}"
 
 
@@ -615,17 +643,31 @@ def _loss_note(old, new):
             "If you only meant to add or change part of it, put them back.")
 
 
+def _read_raw(p):
+    """(text with \n line ends, whether the file uses \r\n). Read without
+    newline translation, so the file's own line ends can be put back."""
+    with open(p, encoding="utf-8", newline="") as f:
+        raw = f.read()
+    crlf = raw.count("\r\n") > raw.count("\n") - raw.count("\r\n")
+    return (raw.replace("\r\n", "\n") if crlf else raw), crlf
+
+
+def _write_raw(p, text, crlf):
+    with open(p, "w", encoding="utf-8", newline="") as f:
+        f.write(text.replace("\r\n", "\n").replace("\n", "\r\n") if crlf else text)
+
+
 def _write(args):
     path = os.path.expanduser(args.get("path", ""))
     content = args.get("content", "")
     p = Path(path)
     try:
-        before = p.read_text(encoding="utf-8") if p.is_file() else ""
+        before, crlf = _read_raw(p) if p.is_file() else ("", False)
     except (OSError, UnicodeDecodeError):
-        before = ""
+        before, crlf = "", False
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        _write_raw(p, content, crlf)
     except OSError as e:
         return f"Error writing {path}: {e}"
     lines = content.count("\n") + (0 if content.endswith("\n") or not content else 1)
@@ -647,9 +689,10 @@ def _edit(args):
         return ("Error: new_text is the same as old_text, so nothing would change. Put "
                 "the changed text in new_text.")
     try:
-        data = p.read_text(encoding="utf-8")
+        data, crlf = _read_raw(p)
     except (OSError, UnicodeDecodeError) as e:
         return f"Error reading {path}: {e}"
+    old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
     count = data.count(old)
     note = ""
     if count == 1:
@@ -680,7 +723,7 @@ def _edit(args):
         note = "" if how == "exact" else " (matched ignoring whitespace differences)"
     updated = data[:start] + new + data[end:]
     try:
-        p.write_text(updated, encoding="utf-8")
+        _write_raw(p, updated, crlf)
     except OSError as e:
         return f"Error writing {path}: {e}"
     first = data.count("\n", 0, start)

@@ -832,3 +832,31 @@ def test_both_input_lines_animate_while_working():
         await pilot.press("escape")
         await _until(pilot, lambda: not app.running)
     _run([SlowStream()], t)
+
+
+def test_a_broken_connection_doesnt_close_the_app():
+    class Dies(SlowStream):
+        def __iter__(self):
+            yield f'data: {json.dumps({"choices": [{"delta": {"content": "Hi "}}]})}\n'.encode()
+            raise ConnectionResetError(104, "Connection reset by peer")
+
+    async def t(pilot, app):
+        await _send(pilot, app, "hi")
+        await _until(pilot, lambda: "lost the connection" in _texts(app))
+        assert app.is_running and not app.running
+        assert [m["role"] for m in app.session.history] == ["system"]
+        await _send(pilot, app, "again")  # and the chat goes on
+        await _until(pilot, lambda: any("Back." in m.source for m in app.query(Markdown)))
+    _run([Dies(), _text_reply("Back.")], t)
+
+
+def test_an_unexpected_error_is_shown_not_a_crash(monkeypatch):
+    def broken(*a, **k):
+        raise ValueError("something odd")
+    monkeypatch.setattr(chat, "agent_turn", broken)
+
+    async def t(pilot, app):
+        await _send(pilot, app, "hi")
+        await _until(pilot, lambda: "ValueError: something odd" in _texts(app))
+        assert app.is_running
+    _run([], t)

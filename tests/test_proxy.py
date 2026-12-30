@@ -102,3 +102,36 @@ def test_rebuild_tool_stream_has_finish_reason():
     assert "delta" in sse
     assert '"finish_reason": "tool_calls"' in sse
     assert "data: [DONE]" in sse
+
+# ---- calls that aren't quite, answers that look like calls, server errors ----
+
+def test_a_call_missing_its_last_brace_is_rebuilt():
+    text = '{"name": "bash", "arguments": {"command": "ls"}'
+    assert looks_like_tool_call(text)
+    out = rebuild_tool_stream([], "m", text).decode()
+    assert '"name": "bash"' in out and "tool_calls" in out
+
+
+def test_an_answer_showing_a_json_example_stays_an_answer():
+    answer = ('To call it, send this body:\n{"name": "get_weather", "arguments": '
+              '{"city": "Paris"}}\nThe server answers with JSON.')
+    assert not looks_like_tool_call(answer)
+    call = '{"name": "get_weather", "arguments": {"city": "Paris"}}'
+    assert looks_like_tool_call(call)
+    assert not looks_like_tool_call(call, tool_names={"bash", "read"})  # not offered
+    assert looks_like_tool_call(call, tool_names={"get_weather"})
+    assert looks_like_tool_call("Running it now:\n" + call)  # prose before is fine
+
+
+def test_the_servers_own_errors_get_through():
+    import io
+    import urllib.error
+    from unittest import mock
+    from superserve import proxy
+    body = b'{"error":{"message":"model \\"nope\\" not found, try pulling it first"}}'
+
+    def boom(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(body))
+    with mock.patch.object(proxy.urllib_request, "urlopen", boom):
+        assert proxy._forward("POST", "http://x/v1/chat/completions", b"{}", {})[:3:2] == \
+            (404, body)
