@@ -31,6 +31,8 @@ SETTINGS = {
                      "that can't see"),
     "think": (True, "the model writes a short plan before acting, shown as its thinking "
                     "(a little slower)"),
+    "animations": (True, "moving lines, spinners, fades and pulses in the chat (turn off for "
+                         "less motion, or over a slow connection)"),
     "transparent": (False, "full-screen chat: let the terminal's own background (and its "
                            "transparency) show through"),
 }

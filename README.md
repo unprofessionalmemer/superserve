@@ -338,6 +338,29 @@ goes back. While it's on, plain named colours (like the yellow of a warning)
 come from your terminal's palette. The inline chat always shows the
 terminal's own background.
 
+#### Animations
+
+The full-screen chat moves where it helps you tell what's going on:
+
+- a command that's running gets a spinner and a timer, and its ✓ or ✗
+  glows for a moment when it finishes
+- the context meter rolls to its new level, shades from green to yellow to
+  red as it fills, and blinks when the chat had to be squeezed to fit
+- the approval and question dialogs slowly pulse, so you notice them
+- "▲ memory 93%" glows in the status bar when this computer's memory is
+  getting short, before the memory guard has to step in
+- "⧉ copy" on a code block turns into "✓ copied"
+- the side panel's numbers roll to new values, and its bar shimmers while a
+  model spins up
+- a force stop flashes the lines around the text box red
+- new parts of the chat fade in, and the title shimmers when it starts
+
+If you prefer less motion, or you're on a slow connection where redraws
+flicker, type `/animations off` (or `superserve config set animations
+false`). Everything stands still at once, and spinners turn into `⋯`.
+`/animations on` brings them back. The inline chat follows the same setting
+for its spinner.
+
 #### Force stop
 
 Esc stops a reply, but the model stays loaded. A model too big for your

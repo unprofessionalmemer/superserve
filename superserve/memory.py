@@ -63,6 +63,23 @@ def critical(info):
     return low or swap_full
 
 
+def tight(info):
+    """Whether memory is getting short: an early warning, well before
+    critical(). Little free memory, or swap half used and memory low."""
+    if not info or not info["total"]:
+        return False
+    if critical(info):
+        return True
+    low = info["available"] < 0.12 * info["total"]
+    swapping = (info["swap_total"] > 0 and info["swap_free"] < 0.5 * info["swap_total"]
+                and info["available"] < 0.25 * info["total"])
+    return low or swapping
+
+
+def used_share(info):
+    return 1 - info["available"] / info["total"] if info and info["total"] else 0.0
+
+
 # ---- does a model fit -------------------------------------------------------------
 
 _SIZES = {}

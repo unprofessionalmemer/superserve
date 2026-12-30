@@ -2028,6 +2028,16 @@ def _handle_slash(cmd, session, say=None):
     if c == "/accel":
         _accel_command(session, rest, say)
         return
+    if c == "/animations":
+        from . import config, ui
+        on = ui.on_off(rest, ui.animations_on())
+        if on is None:
+            say("  [dim]/animations on, /animations off, or /animations to switch[/]")
+            return
+        config.set_value("animations", "true" if on else "false")
+        say("  animations on" if on else "  animations off: no spinners or moving lines "
+            "[dim](here and in the full-screen chat)[/]")
+        return
     if c == "/transparent":
         say("  [dim]the inline chat always shows the terminal's own background; "
             "/transparent is for the full-screen chat[/]")

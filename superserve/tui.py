@@ -13,6 +13,8 @@ second, so the model is never held up waiting on the screen.
 """
 
 import collections
+import functools
+import itertools
 import math
 import os
 import shutil
@@ -25,22 +27,25 @@ from datetime import datetime
 from rich.console import Group
 from rich.table import Table
 from rich.text import Text
-from textual import events, work
+from textual import constants, events, work
 from textual.actions import SkipAction
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.color import Color
+from textual.geometry import Region
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import (Button, ContentSwitcher, Input, Markdown, OptionList, Static,
                              TextArea)
 from textual.widgets.option_list import Option
 
-from . import accel, chat, config, providers, title, tools, ui
+from . import accel, chat, config, memory, providers, title, tools, ui
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPIN_UP = "◜◠◝◞◡◟"          # the model loading into memory
 SPIN_UP_COLOR = "#c792ea"
+STILL = ui.STILL  # in place of a spinner while animations are off
 
 KEYS_HELP = (
     ("Enter", "send"),
@@ -200,7 +205,68 @@ def quote(text, limit=1500):
     return "\n".join("> " + line if line.strip() else ">" for line in text.splitlines())
 
 
-class UserMessage(Static):
+def _paint(widget, content, layout=None):
+    """Update a widget that redraws often, as cheaply as can be:
+    - not at all when nothing changed (every repaint goes to the terminal,
+      and behind a dialog it redraws the whole screen)
+    - without a layout of the whole screen (costly, and more so the longer
+      the chat) unless the text's shape changed; a new colour or spinner
+      frame doesn't change it."""
+    if isinstance(content, Text) and content == getattr(widget, "_painted", None):
+        return
+    widget._painted = content.copy() if isinstance(content, Text) else None
+    if layout is None:
+        shape = (content.cell_len, content.plain.count("\n")) if isinstance(content, Text) else None
+        layout = shape is None or shape != getattr(widget, "_shape", None)
+        widget._shape = shape
+    widget.update(content, layout=layout)
+
+
+def _pulse(now, period):
+    """0..1..0 over `period` seconds, smoothly."""
+    return (math.sin(2 * math.pi * now / period) + 1) / 2
+
+
+def _ease(t):
+    return 1 - (1 - t) ** 3
+
+
+class FadeIn:
+    """Fades its text in when it appears in the chat (unless animations are
+    off). The app's frame timer moves the fade along."""
+
+    FADE, FROM = 0.35, 0.15
+
+    def on_mount(self):
+        fading = getattr(self.app, "fading", None)
+        if fading is not None and getattr(self.app, "motion", False):
+            self.styles.text_opacity = self.FROM
+            fading[self] = time.monotonic()
+
+    def fade_step(self, began, now):
+        """Move the fade on; False once it's done."""
+        p = (now - began) / self.FADE
+        if p >= 1 or not self.is_attached:
+            self.styles.text_opacity = 1.0
+            return False
+        self.styles.text_opacity = self.FROM + (1 - self.FROM) * _ease(p)
+        return True
+
+
+class ReplyMarkdown(Markdown):
+    """A reply's markdown: each new paragraph, list or heading fades in as
+    it's written."""
+
+    _fading = {}
+
+    def get_block_class(self, block_name):
+        base = super().get_block_class(block_name)
+        if base not in self._fading:
+            self._fading[base] = type(base.__name__, (FadeIn, base), {})
+        return self._fading[base]
+
+
+class UserMessage(FadeIn, Static):
     def __init__(self, text, refs=()):
         from . import references
         self.text = text
@@ -238,7 +304,7 @@ def elaborated(text):
                      for line in lines).strip()
 
 
-class ElaborateLine(Static):
+class ElaborateLine(FadeIn, Static):
     """An Elaborate request in the chat, kept short: the model gets the whole
     instruction, the chat shows "↪ User requested elaboration: …"."""
 
@@ -255,7 +321,7 @@ class ElaborateLine(Static):
         super().__init__(t, classes="elaborate")
 
 
-class Note(Static):
+class Note(FadeIn, Static):
     """A line from SuperServe itself (command output, errors, notices)."""
 
     def __init__(self, renderable, kind="info"):
@@ -264,20 +330,80 @@ class Note(Static):
         super().__init__(renderable, classes=f"note {kind}")
 
 
-class ToolLine(Static):
-    """⏺ bash  ls -la   then   ⎿ result summary"""
+class ToolLine(FadeIn, Static):
+    """⏺ bash  ls -la  ⠹ 4s   while it runs, then   ✓ bash  ls -la
+                                                    ⎿ result summary
+    The ✓ (or ✗, or ⊘ when declined) glows for a moment, then settles."""
+
+    FLASH = 0.8
+    OK, BAD, SKIP = (95, 215, 135), (255, 95, 95), (255, 200, 60)
+    GREY = (140, 140, 140)
 
     def __init__(self, name, args):
         self.tool = name
-        self.head = Text("⏺ ", style="cyan")
-        self.head.append(name, style="bold cyan")
-        self.head.append("  " + ui._summarize_args(name, args))
+        self.args_text = ui._summarize_args(name, args)
+        self.head = self._head("⏺", "cyan")
+        self.result = None       # (summary, style) once it's done
+        self.finished_at = None  # while the result glows
+        self.run_since = None    # when it started running
+        self._key = None         # what the running line last showed
         super().__init__(self.head, classes="tool")
 
-    def set_result(self, summary, style="dim"):
+    def _head(self, icon, style):
+        t = Text(style="cyan")  # as before: arguments and result read in cyan
+        t.append(icon + " ", style=style)
+        t.append(self.tool, style="bold cyan")
+        t.append("  " + self.args_text)
+        return t
+
+    @property
+    def done(self):
+        return self.result is not None
+
+    def tick(self, active, spin):
+        """While it runs: a spinner and how long it has taken (from 1s on)."""
+        now = time.monotonic()
+        if active and self.run_since is None:
+            self.run_since = now
+        key = (spin, int(now - self.run_since)) if active else None
+        if key == self._key:
+            return
+        self._key = key
         t = self.head.copy()
-        t.append("\n  ⎿ " + summary, style=style)
-        self.update(t)
+        if active:
+            t.append(f"  {spin}", style="cyan")
+            if key[1] >= 1:
+                t.append(f" {key[1]}s", style="dim")
+        _paint(self, t)
+
+    def set_result(self, summary, style="dim", flash=False):
+        self.result = (summary, style)
+        self.finished_at = time.monotonic() if flash else None
+        self.draw()
+
+    def draw(self):
+        summary, style = self.result
+        if style == "red":
+            icon, settled, rgb = "✗", "red", self.BAD
+        elif style == "yellow":
+            icon, settled, rgb = "⊘", "yellow", self.SKIP
+        else:
+            icon, settled, rgb = "✓", "green", self.OK
+        amount = 0.0
+        if self.finished_at is not None:
+            amount = 1 - (time.monotonic() - self.finished_at) / self.FLASH
+            if amount <= 0:
+                amount, self.finished_at = 0.0, None
+        t = self._head(icon, f"bold {_hex(_mix(rgb, (255, 255, 255), 0.5 * amount))}"
+                       if amount else settled)
+        if amount and style == "dim":
+            line_style = _hex(_mix(self.GREY, rgb, amount))
+        elif amount:
+            line_style = f"bold {style}"
+        else:
+            line_style = style
+        t.append("\n  ⎿ " + summary, style=line_style)
+        _paint(self, t)
 
 
 class _NoWidget:
@@ -287,7 +413,7 @@ class _NoWidget:
         pass
 
 
-class Thinking(Static):
+class Thinking(FadeIn, Static):
     """The model at work, shown in the chat: "⠋ thinking 4s", with a thinking
     model's reasoning streaming below it. Afterwards it shrinks to "∴ thought
     for 12s", which can be clicked to read the reasoning again."""
@@ -318,7 +444,7 @@ class Thinking(Static):
         reason = self.reason.strip()
         t = Text()
         if not self.done:
-            if self.label == chat.SPINNING_UP:
+            if self.label == chat.SPINNING_UP and spin != STILL:
                 spin = SPIN_UP[int(time.monotonic() * 8) % len(SPIN_UP)]
             style = SPIN_UP_COLOR if self.label == chat.SPINNING_UP else "yellow"
             t.append(f"{spin} {self.label} {ui.fmt_seconds(seconds)}", style=style)
@@ -335,7 +461,7 @@ class Thinking(Static):
                 t.append(reason, style="dim italic")
             else:
                 t.append("  (click to show)", style="dim")
-        self.update(t)
+        _paint(self, t)
 
     def on_click(self):
         if self.done and self.reason.strip():
@@ -343,7 +469,7 @@ class Thinking(Static):
             self.draw()
 
 
-class CodeBlock(Static):
+class CodeBlock(FadeIn, Static):
     """A code block from a reply, kept compact in the chat: one header line
     ("▸ css · 42 lines") that expands to the highlighted code when clicked.
     Short blocks start open. "copy" on the header copies the code."""
@@ -351,6 +477,7 @@ class CodeBlock(Static):
     OPEN_UP_TO = 8   # blocks this short are shown open
     TAIL = 3         # lines shown while it's being written
     COPY = "⧉ copy"
+    COPIED, COPIED_FOR = "✓ copied", 1.5
 
     def __init__(self, lang=""):
         self.lang = (lang or "").split()[0] if (lang or "").strip() else ""
@@ -358,6 +485,7 @@ class CodeBlock(Static):
         self.done = False
         self.expanded = False
         self._copy_at = None  # column where "copy" starts on the header
+        self.copied_at = None
         super().__init__("", classes="code")
         self.draw()
 
@@ -416,7 +544,10 @@ class CodeBlock(Static):
             head.append("  click to " + ("collapse" if self.expanded else "expand"), style="dim")
         head.append("   ")
         self._copy_at = head.cell_len
-        head.append(self.COPY, style="cyan")
+        if self.copied_at is not None and time.monotonic() - self.copied_at < self.COPIED_FOR:
+            head.append(self.COPIED, style="bold green")
+        else:
+            head.append(self.COPY, style="cyan")
         if self.expanded:
             head.append("\n").append_text(self._code_text(self.code))
         self.update(head)
@@ -440,7 +571,9 @@ class CodeBlock(Static):
             return  # still being written, or the click ended a text selection
         if event.y == 0 and self._copy_at is not None and event.x >= self._copy_at:
             copy_text(self.app, self.code.rstrip("\n") + "\n")
-            self.app.notify("Code copied", timeout=2)
+            self.copied_at = time.monotonic()
+            self.draw()
+            self.set_timer(self.COPIED_FOR + 0.05, self.draw)  # back to "copy"
             return
         self.expanded = not self.expanded
         self.draw()
@@ -695,7 +828,38 @@ class ContextMenu(ModalScreen):
         self.dismiss(None)
 
 
-class ConfirmScreen(ModalScreen):
+class PulsingBorder:
+    """A dialog whose border slowly brightens and dims, so it's noticed when
+    you look back at the terminal."""
+
+    PULSE = 1.8
+
+    def start_pulse(self, box_id):
+        self._pulse_box = self.query_one(box_id)
+        kind, color = self._pulse_box.styles.border_top
+        self._pulse_kind = kind or "thick"
+        self._pulse_rgb = (color.r, color.g, color.b) if color.a else (255, 200, 60)
+        if getattr(self.app, "motion", False):
+            self.set_interval(0.1, self.pulse_frame)
+
+    def pulse_frame(self):
+        level = round(_pulse(time.monotonic(), self.PULSE) * 12) / 12  # 13 shades
+        if level == getattr(self, "_pulse_level", None):
+            return  # same shade as last frame: nothing to send
+        self._pulse_level = level
+        rgb = _mix(_mix(self._pulse_rgb, (0, 0, 0), 0.6), self._pulse_rgb, 0.35 + 0.65 * level)
+        box = self._pulse_box
+        edge = (self._pulse_kind, Color.parse(_hex(rgb)))
+        for side in ("border_top", "border_right", "border_bottom", "border_left"):
+            box.styles.set_rule(side, edge)
+        # Repaint only the border: refreshing the whole box would redraw
+        # everything inside it on every frame.
+        (w, h), (x, y) = box.outer_size, box.content_offset
+        box.refresh(Region(-x, -y, w, 1), Region(-x, h - 1 - y, w, 1),
+                    Region(-x, -y, 1, h), Region(w - 1 - x, -y, 1, h))
+
+
+class ConfirmScreen(PulsingBorder, ModalScreen):
     """Asks before a command runs or a file changes."""
 
     BINDINGS = [
@@ -724,6 +888,7 @@ class ConfirmScreen(ModalScreen):
 
     def on_mount(self):
         self.query_one("#no", Button).focus()
+        self.start_pulse("#dialog")
 
     def on_button_pressed(self, event: Button.Pressed):
         self.dismiss(event.button.id)
@@ -738,11 +903,25 @@ def _rgb(color):
 
 
 def _hex(rgb):
-    return "#%02x%02x%02x" % tuple(max(0, min(255, round(c))) for c in rgb)
+    return _hex_of(tuple(max(0, min(255, round(c))) for c in rgb))
+
+
+@functools.lru_cache(maxsize=4096)
+def _hex_of(rgb):
+    return "#%02x%02x%02x" % rgb
 
 
 def _mix(a, b, t):
     return tuple(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+
+def _runs(styles, char="━"):
+    """A line of `char`s in these colours, neighbours of one colour joined
+    into one piece (far fewer pieces to draw)."""
+    t = Text()
+    for style, same in itertools.groupby(styles):
+        t.append(char * sum(1 for _ in same), style=style)
+    return t
 
 
 class BorderEffect:
@@ -758,6 +937,7 @@ class BorderEffect:
     PERIOD, BAND, PEAK = 26, 10, 0.85              # working sweep
     IDLE_PERIOD, IDLE_SHADE, IDLE_COLS = 40, 0.55, 1.2  # idle gradient
     HIGHLIGHT = (255, 255, 255)
+    FLASH, FLASH_COLOR = 1.0, (255, 70, 70)   # after a force stop
 
     def __init__(self, color, gradient, label=""):
         self.base = self.target = self.start = _rgb(color)
@@ -768,6 +948,23 @@ class BorderEffect:
         self.last = time.monotonic()
         self.label = label
         self.dirty = True
+        self.motion = True    # False: one plain colour, no movement
+        self.flash_at = None
+
+    def flash(self):
+        """Flash red for a moment (after a force stop)."""
+        if self.motion:
+            self.flash_at = time.monotonic()
+            self.dirty = True
+
+    def _flash_amount(self, now):
+        if self.flash_at is None:
+            return 0.0
+        amount = 1 - (now - self.flash_at) / self.FLASH
+        if amount <= 0:
+            self.flash_at, self.dirty = None, True  # one more frame, back to normal
+            return 0.0
+        return amount
 
     def retarget(self, color, gradient, label=""):
         self.start, self.target, self.progress = self.base, _rgb(color), 0.0
@@ -776,6 +973,10 @@ class BorderEffect:
         self.dirty = True
 
     def needs_frame(self, working):
+        if not self.motion:
+            return self.dirty
+        if self.flash_at is not None:
+            return True
         settled = (self.progress >= 1 and self.idle_amount == self.idle_target
                    and self.blend == (1.0 if working else 0.0))
         return self.dirty or working or not settled or self.idle_target > 0
@@ -812,28 +1013,28 @@ class BorderEffect:
             self.base = _mix(self.start, self.target, self.progress)
         self.idle_amount = self._toward(self.idle_amount, self.idle_target, step)
         self.blend = self._toward(self.blend, 1.0 if working else 0.0, step)
+        if not self.motion:
+            self.progress, self.base = 1.0, self.target
+            self.idle_amount = self.blend = 0.0
         self.dirty = False
-        color = _hex(self.base)
-        if self.idle_amount > 0 or self.blend > 0:
-            styles = [_hex(self.column(i)) for i in range(width)]
+        flash = self._flash_amount(now)
+        color = _hex(_mix(self.base, self.FLASH_COLOR, flash))
+        if self.idle_amount > 0 or self.blend > 0 or flash:
+            cols = [self.column(i) for i in range(width)]
+            styles = [_hex(_mix(c, self.FLASH_COLOR, flash)) for c in cols]
         else:
             styles = [color] * width
-        top = Text()
-        for style in styles:
-            top.append("━", style=style)
+        top = _runs(styles)
         label = f" ⚡ {self.label} " if self.label and width > len(self.label) + 8 else ""
-        bottom = Text()
         start = max(width - len(label) - 1, 0) if label else width
-        for style in styles[:start]:
-            bottom.append("━", style=style)
+        bottom = _runs(styles[:start])
         if label:
             bottom.append(label, style=f"bold {color}")
-            for style in styles[start + len(label):]:
-                bottom.append("━", style=style)
+            bottom.append_text(_runs(styles[start + len(label):]))
         return color, top, bottom
 
 
-class QuestionScreen(ModalScreen):
+class QuestionScreen(PulsingBorder, ModalScreen):
     """SuperServe asking you something: one tab per question plus a Review
     tab. Pick options with ↑ ↓ and Enter (or 1-9), or type your own answer;
     ← → or Tab move between tabs; the Review tab sends the answers."""
@@ -880,6 +1081,7 @@ class QuestionScreen(ModalScreen):
 
     def on_mount(self):
         self._show(0)
+        self.start_pulse("#qdialog")
 
     # -- rendering ------------------------------------------------------------
     def _answered(self, i):
@@ -1153,6 +1355,16 @@ class SuperServeApp(App):
                                    self.session.profile if active else "")
         self.helpers = {}           # index -> [agent, state] for the running accelgen call
         self.verb = title.pick_verb()  # "(Fiddling) superserve" in the terminal's title
+        self._tweens = {}           # key -> [from, to, started]: numbers rolling to new values
+        self._rolling = False       # something drawn this frame is still rolling
+        self.mem_tight = None       # share of memory used, while it's getting short
+        self._mem_checked = 0.0
+        self.ctx_pulse_at = None    # when the context got squeezed
+        self._born = None
+        self.fading = {}            # widget -> when it appeared, while it fades in
+        self._side = None           # the side panel, once mounted
+        self._settle = False        # panels were repainted without a layout
+        self._set_motion(bool(config.get("animations")))
 
     # -- layout ------------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -1195,6 +1407,7 @@ class SuperServeApp(App):
         # The terminal belongs to Textual now: titles go out through it.
         title.current().writer = lambda text: self._driver and self._driver.write(text)
         self.chat_log = self.query_one("#chat", VerticalScroll)
+        self._side = self.query_one("#side")
         self.chat_log.anchor()
         self.input = self.query_one("#input", ChatInput)
         self.input.focus()
@@ -1205,8 +1418,8 @@ class SuperServeApp(App):
         if self.resume:
             self._render_history(self.session.history)
         self.set_interval(0.05, self._drain)
-        self.set_interval(BorderEffect.FRAME, self._paint_border)
-        self.set_interval(BorderEffect.FRAME, self._paint_word)
+        self.set_interval(BorderEffect.FRAME, self._frame)
+        self._born = time.monotonic()
         self.set_interval(0.25, self._tick)
         self.set_interval(3, self.poll_runtime)
         self.poll_runtime()
@@ -1242,9 +1455,10 @@ class SuperServeApp(App):
         self._thinking_tick()
         left = Text()
         elapsed = time.monotonic() - self.state_since
-        spin = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
+        spin = self._spin()
+        self._check_memory()
         if self.state == "wait" and self.state_label == chat.SPINNING_UP:
-            up = SPIN_UP[int(time.monotonic() * 8) % len(SPIN_UP)]
+            up = self._spin(SPIN_UP, 8)
             left.append(f"{up} spinning up ", style=f"bold {SPIN_UP_COLOR}")
             left.append(self.session.model, style=SPIN_UP_COLOR)
             left.append(f" {ui.fmt_seconds(elapsed)}", style=SPIN_UP_COLOR)
@@ -1267,24 +1481,32 @@ class SuperServeApp(App):
                 left.append(f" · last reply {ui.fmt_seconds(s['seconds'])}", style="dim")
                 if s.get("tokens_per_second"):
                     left.append(f" · {s['tokens_per_second']:.1f} tok/s", style="dim")
-        self._w("status-left").update(left)
+        _paint(self._w("status-left"), left, layout=False)  # one line, fills its space
+        self._paint_status_right()
 
+    def _paint_status_right(self):
         right = Text()
-        used = self.last_stats.get("context_tokens")
-        window = (self.runtime or {}).get("context_length")
-        if used and window:
+        if self.mem_tight is not None:
+            glow = _pulse(time.monotonic(), 1.2) if self.motion else 1.0
+            right.append(f"▲ memory {self.mem_tight:.0%}",
+                         style=f"bold {_hex(_mix((120, 40, 40), (255, 85, 85), glow))}")
+            right.append("  ")
+        bar = self._ctx_bar(8)
+        if bar is not None:
             right.append("context ", style="dim")
-            right.append_text(ui.context_bar(used, window, width=8))
+            right.append_text(bar)
             right.append("  ")
         if self.confirm.state["allow_all"]:
             right.append("auto-approve ", style="yellow")
         if self.session.unlimited:
             right.append("no limits ", style="yellow")
         hint = "Esc stop  ^K force" if self.running else "^B panel  ^Q quit"
-        self._w("force").update(Text("■ force stop", style="bold white on dark_red")
-                                if self.running else "")
+        if self.running != getattr(self, "_force_shown", None):  # only when it changes
+            self._force_shown = self.running
+            self._w("force").update(Text("■ force stop", style="bold white on dark_red")
+                                    if self.running else "")
         right.append(hint, style="dim")
-        self._w("status-right").update(right)
+        _paint(self._w("status-right"), right)
 
     # -- details: top bar and side panel ---------------------------------------
     # The word in the top bar, "(Fiddling) SuperServe", fades in and out.
@@ -1311,21 +1533,43 @@ class SuperServeApp(App):
         r, g, b = (round(d + (c - d) * amount) for c, d in zip(bright, cls.DIM))
         return f"#{r:02x}{g:02x}{b:02x}"
 
-    def _paint_word(self):
-        word = self._top_word()
-        if word is None and getattr(self, "_word_shown", None) is None:
-            return
-        self._word_shown = word
-        self._w("topbar").update(self._top_text())
+    INTRO = 0.9   # seconds of the title's shimmer at start
 
-    def _top_text(self):
+    def _intro(self):
+        """How far through the title's opening shimmer (0..1), or None."""
+        if not self.motion or self._born is None:
+            return None
+        p = (time.monotonic() - self._born) / self.INTRO
+        return p if p < 1 else None
+
+    def _paint_word(self, still=False):
+        word = self._top_word()
+        still = still or not self.motion
+        key = (word, not still and self._intro() is not None)
+        last = getattr(self, "_word_key", (None, False))
+        if key == last and (still or key == (None, False)):
+            return  # nothing moves (an unchanged word doesn't pulse when still)
+        self._word_key = key
+        _paint(self._w("topbar"), self._top_text(still))
+
+    def _top_text(self, still=False):
         top = Text()
         top.append("✦ ", style="bold cyan")
         word = self._top_word()
         if word is not None:
             text, kind = word
-            top.append(f"({text}) ", style=f"bold {self.word_color(kind, time.monotonic())}")
-        top.append("SuperServe", style="bold cyan")
+            color = (self.word_color(kind, time.monotonic()) if self.motion and not still
+                     else _hex(self.WORD_COLORS[kind]))
+            top.append(f"({text}) ", style=f"bold {color}")
+        intro = None if still else self._intro()
+        if intro is None:
+            top.append("SuperServe", style="bold cyan")
+        else:  # a light sweeps across the name at start
+            pos = intro * (len("SuperServe") + 6) - 3
+            for i, ch in enumerate("SuperServe"):
+                lit = max(0.0, 1 - abs(i - pos) / 2.5)
+                top.append(ch, style=f"bold {_hex(_mix((95, 215, 255), (255, 255, 255), lit))}"
+                           if lit else "bold cyan")
         top.append("   ")
         top.append(self.session.model, style="bold")
         if accel.is_active(self.session.profile):
@@ -1359,14 +1603,18 @@ class SuperServeApp(App):
         if r:
             if r.get("params"):
                 rows.append(("size", f"{r['params']} · {r.get('quant') or ''}".strip(" ·")))
-            gpu = r["gpu_share"]
-            bar = Text("█" * round(gpu * 12), style="green")
-            bar.append("█" * (12 - round(gpu * 12)), style="blue")
+            gpu = self._roll("gpu", r["gpu_share"])
+            on_gpu = round(gpu * 12)
+            if self._spinning_up() and self.motion:
+                bar = self._shimmer([self.GPU_RGB] * on_gpu + [self.CPU_RGB] * (12 - on_gpu))
+            else:
+                bar = Text("█" * on_gpu, style="green")
+                bar.append("█" * (12 - on_gpu), style="blue")
             rows.append(("runs on", bar))
             rows.append(("", Text.assemble((f"GPU {gpu:.0%}", "green"), " · ",
                                            (f"CPU {1 - gpu:.0%}", "blue"))))
-            rows.append(("memory", f"{ui.fmt_bytes(r['size'])}"
-                                   f"  ({ui.fmt_bytes(r['vram'])} on GPU)"))
+            rows.append(("memory", f"{ui.fmt_bytes(self._roll('mem', r['size']))}"
+                                   f"  ({ui.fmt_bytes(self._roll('vram', r['vram']))} on GPU)"))
             if r.get("context_length"):
                 rows.append(("window", f"{r['context_length']:,} tokens"))
             if r.get("expires_at"):
@@ -1376,9 +1624,26 @@ class SuperServeApp(App):
             rows.append(("runs on", Text(f"{providers.label(provider)} (cloud)", style="cyan")))
             if not providers.usable(provider):
                 rows.append(("", Text(f"no key: superserve keys set {provider}", style="red")))
+        elif self._spinning_up():
+            rows.append(("status", Text("spinning up: loading into memory",
+                                        style=SPIN_UP_COLOR)))
+            dim = _mix(_rgb(SPIN_UP_COLOR), (0, 0, 0), 0.55)
+            rows.append(("", self._shimmer([dim] * 12, "▰")))
         else:
             rows.append(("status", Text("not loaded (loads on first message)", style="dim")))
         return self._section("Model", rows)
+
+    GPU_RGB, CPU_RGB = (95, 215, 135), (95, 135, 215)
+
+    def _shimmer(self, colors, char="█"):
+        """A bar of `char`s in these colours with a light sweeping along it
+        (while a model spins up)."""
+        pos = (time.monotonic() * 14) % (len(colors) + 8) - 4 if self.motion else None
+        t = Text()
+        for i, rgb in enumerate(colors):
+            lit = max(0.0, 1 - abs(i - pos) / 3) if pos is not None else 0.0
+            t.append(char, style=_hex(_mix(rgb, (255, 255, 255), 0.65 * lit)))
+        return t
 
     def _panel_speed(self):
         s = self.last_stats
@@ -1388,15 +1653,16 @@ class SuperServeApp(App):
         if s.get("first_token") is not None:
             rows.append(("1st token", ui.fmt_seconds(s["first_token"])))
         if s.get("tokens_per_second"):
-            rows.append(("writing", f"{s['tokens_per_second']:.1f} tok/s"))
+            rows.append(("writing", f"{self._roll('tps', s['tokens_per_second']):.1f} tok/s"))
         if s.get("prompt_per_second"):
-            rows.append(("reading", f"{s['prompt_per_second']:.0f} tok/s"))
+            rows.append(("reading", f"{self._roll('pps', s['prompt_per_second']):.0f} tok/s"))
         if s.get("completion_tokens"):
-            rows.append(("tokens out", f"{s['completion_tokens']:,}"))
+            rows.append(("tokens out", f"{round(self._roll('out', s['completion_tokens'])):,}"))
         if self.load_seconds:
             rows.append(("model load", ui.fmt_seconds(self.load_seconds)))
         if self.session_tokens:
-            rows.append(("this chat", f"{self.session_tokens:,} tokens written"))
+            rows.append(("this chat",
+                         f"{round(self._roll('chat', self.session_tokens)):,} tokens written"))
         return self._section("Speed", rows)
 
     def _panel_context(self):
@@ -1404,8 +1670,8 @@ class SuperServeApp(App):
         window = (self.runtime or {}).get("context_length")
         if not used or not window:
             return self._section("Context", [("", Text("after the first reply", style="dim"))])
-        rows = [("used", Text.assemble(ui.context_bar(used, window, width=12))),
-                ("", f"{used:,} of {window:,} tokens")]
+        rows = [("used", self._ctx_bar(12)),
+                ("", f"{round(self._roll('ctx_used', used)):,} of {window:,} tokens")]
         level = ui.context_level(used, window)
         if level == "full":
             rows.append(("", Text("Full: the oldest messages are being cut off. "
@@ -1444,6 +1710,169 @@ class SuperServeApp(App):
         for path in self.files_read[-8:]:
             rows.append(("read", self._show_path(path)))
         return self._section("Files", rows)
+
+    # -- things that move ---------------------------------------------------------
+    ROLL = 0.6      # seconds for a number to roll to its new value
+    SQUEEZE = 1.2   # seconds the context bar pulses after the chat is squeezed
+    CTX_STOPS = ((0.0, (95, 215, 135)), (0.6, (95, 215, 135)), (0.8, (255, 200, 60)),
+                 (0.95, (255, 95, 95)), (1.0, (255, 95, 95)))
+    MEM_EVERY = 1.0
+
+    def _spin(self, frames=SPINNER, rate=10):
+        if not self.motion:
+            return STILL
+        return frames[int(time.monotonic() * rate) % len(frames)]
+
+    def _roll(self, key, target):
+        """The value to show for a number that rolls to new values. The first
+        value shows as it is."""
+        if not self.motion:
+            return target
+        now = time.monotonic()
+        tween = self._tweens.get(key)
+        if tween is None:
+            self._tweens[key] = [target, target, now - self.ROLL]
+            return target
+        if target != tween[1]:
+            tween[:] = [self._tween_value(tween, now), target, now]
+        progress = min(1.0, (now - tween[2]) / self.ROLL)
+        if progress < 1:
+            self._rolling = True
+        return self._tween_value(tween, now)
+
+    def _tween_value(self, tween, now):
+        start, end, began = tween
+        return start + (end - start) * _ease(min(1.0, (now - began) / self.ROLL))
+
+    @classmethod
+    def ctx_color(cls, share):
+        """Green, then yellow, then red as the context fills, blending between."""
+        for (a, ca), (b, cb) in zip(cls.CTX_STOPS, cls.CTX_STOPS[1:]):
+            if share <= b:
+                return _mix(ca, cb, (share - a) / (b - a))
+        return cls.CTX_STOPS[-1][1]
+
+    def _ctx_bar(self, width):
+        used = self.last_stats.get("context_tokens")
+        window = (self.runtime or {}).get("context_length")
+        if not used or not window:
+            return None
+        shown = self._roll("context", min(used / window, 1.0))
+        color = self.ctx_color(shown)
+        if self.ctx_pulse_at is not None:
+            age = time.monotonic() - self.ctx_pulse_at
+            if age < self.SQUEEZE and self.motion:
+                blink = 0.5 - 0.5 * math.cos(2 * math.pi * age / 0.4)
+                color = _mix(color, (255, 255, 255), 0.75 * blink * (1 - age / self.SQUEEZE))
+                self._rolling = True
+            else:
+                self.ctx_pulse_at = None
+        filled = round(shown * width)
+        style = _hex(color)
+        t = Text("▰" * filled, style=style)
+        t.append("▱" * (width - filled), style="dim")
+        t.append(f" {shown:.0%}", style=style)
+        return t
+
+    def _context_moved(self, before, after):
+        """Pulse the context bar when the chat was squeezed to fit, or just
+        got full."""
+        window = (self.runtime or {}).get("context_length")
+        if not (before and after and window):
+            return
+        squeezed = after < before * 0.85 and before / window > 0.75
+        newly_full = (ui.context_level(after, window) == "full"
+                      and ui.context_level(before, window) != "full")
+        if squeezed or newly_full:
+            self.ctx_pulse_at = time.monotonic()
+
+    def _check_memory(self):
+        now = time.monotonic()
+        if now - self._mem_checked < self.MEM_EVERY:
+            return
+        self._mem_checked = now
+        if not memory.is_local(self.session.host):
+            self.mem_tight = None
+            return
+        info = memory.meminfo()
+        self.mem_tight = memory.used_share(info) if memory.tight(info) else None
+
+    def _spinning_up(self):
+        return self.state == "wait" and self.state_label == chat.SPINNING_UP
+
+    def _tool_running(self):
+        return self.state == "wait" and self.state_label.startswith(("running ", "helpers"))
+
+    def _frame(self):
+        """One timer for everything that moves, drawn together: one screen
+        update a frame instead of one per moving part."""
+        if len(self.screen_stack) > 1:
+            # A dialog is open: anything that changes behind it makes Textual
+            # redraw the whole screen, so the background holds still (the
+            # dialog's own border keeps pulsing). A new word still shows.
+            self._paint_word(still=True)
+            return
+        with self.batch_update():
+            self._paint_border()
+            self._paint_word()
+            self._motion()
+
+    def _motion(self):
+        """Each frame: redraw only what is moving right now."""
+        if self.fading:
+            now = time.monotonic()
+            for widget, began in list(self.fading.items()):
+                if not widget.fade_step(began, now):
+                    del self.fading[widget]
+        for line in self.tool_lines[-4:]:
+            if line.finished_at is not None:
+                line.draw()
+        if self.tool_lines and not self.tool_lines[-1].done:
+            running = self._tool_running()
+            self.tool_lines[-1].tick(running, self._spin() if running else None)
+        side = self._side is not None and not self._side.has_class("hidden")
+        # In-between frames repaint only; a layout follows once things settle.
+        if side and self.motion and self._spinning_up():
+            self._w("p-model").update(self._panel_model(), layout=False)
+            self._settle = True
+        if self._rolling:
+            self._rolling = False
+            if side:
+                self._w("p-model").update(self._panel_model(), layout=False)
+                self._w("p-speed").update(self._panel_speed(), layout=False)
+                self._w("p-context").update(self._panel_context(), layout=False)
+                self._settle = True
+            self._paint_status_right()
+        elif self._settle and not self._spinning_up():
+            self._settle = False
+            self.refresh_details()
+        elif self.mem_tight is not None and self.motion:
+            self._paint_status_right()
+
+    def _set_motion(self, on):
+        self.motion = on
+        self.border.motion = on
+        self.border.dirty = True
+        self.animation_level = constants.TEXTUAL_ANIMATIONS if on else "none"
+        self._tweens.clear()
+        if not on:
+            for widget in getattr(self, "fading", {}):
+                widget.styles.text_opacity = 1.0
+            self.fading = {}
+
+    def animations(self, args):
+        """/animations [on|off]: switch them (saved for next time)."""
+        on = ui.on_off(args, self.motion)
+        if on is None:
+            return "  [dim]/animations on, /animations off, or /animations to switch[/]"
+        self._set_motion(on)
+        try:
+            config.set_value("animations", "true" if on else "false")
+        except OSError:
+            pass
+        self.refresh_details()
+        return ("  animations on" if on else "  animations off: nothing moves or fades "
+                "[dim](/animations on to go back)[/]")
 
     def _show_path(self, path):
         """Relative to the chat's folder when inside it, else with ~."""
@@ -1502,12 +1931,12 @@ class SuperServeApp(App):
                     _, name, ok, output = event
                     summary, style = _result_summary(name, ok, output)
                     if self.tool_lines:
-                        self.tool_lines[-1].set_result(summary, style)
+                        self.tool_lines[-1].set_result(summary, style, flash=self.motion)
                     self._finish_activity("✓" if style == "dim" else "✗",
                                           "green" if style == "dim" else "red")
                 elif kind == "declined":
                     if self.tool_lines:
-                        self.tool_lines[-1].set_result("declined", "yellow")
+                        self.tool_lines[-1].set_result("declined", "yellow", flash=self.motion)
                     self._finish_activity("⊘", "yellow")
                 elif kind == "confirm":
                     _, name, args, holder = event
@@ -1530,10 +1959,14 @@ class SuperServeApp(App):
                 elif kind == "helper":
                     await self._helper_event(event[1], event[2])
                 elif kind == "stats":
+                    self._context_moved(self.last_stats.get("context_tokens"),
+                                        event[1].get("context_tokens"))
                     self.last_stats = event[1]
                     self.refresh_details()
                 elif kind == "note":
                     self.current_md = None
+                    if "context window" in str(event[1]):
+                        self.ctx_pulse_at = time.monotonic()  # the chat was squeezed
                     await self.chat_log.mount(Note(event[1], "info"))
         finally:
             self._draining = False
@@ -1570,8 +2003,8 @@ class SuperServeApp(App):
         if not self.border.needs_frame(self.running):
             return
         color, top, bottom = self.border.frame(width, self.running)
-        self._w("edge").update(top)
-        self._w("edge-bottom").update(bottom)
+        _paint(self._w("edge"), top, layout=False)        # always one line high
+        _paint(self._w("edge-bottom"), bottom, layout=False)
 
     def _profile_changed(self):
         prof = accel.profile(self.session.profile)
@@ -1582,9 +2015,6 @@ class SuperServeApp(App):
     # -- the thinking block in the chat ----------------------------------------
     THINKING_LABELS = ("thinking", chat.SPINNING_UP, "preparing a tool call")
     THINKING_DELAY = 0.4  # seconds before the block appears, so quick steps don't flicker
-
-    def _spin(self):
-        return SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
 
     def _show_thinking(self, force=False):
         """The live thinking block, added to the chat if it isn't there yet."""
@@ -1686,7 +2116,7 @@ class SuperServeApp(App):
         if self.current_md is None:
             if not text.strip():
                 return
-            self.current_md = Markdown()
+            self.current_md = ReplyMarkdown()
             self.current_md.reply_source = self.current_source
             await self.chat_log.mount(self.current_md)
             text = text.lstrip("\n")
@@ -1865,6 +2295,9 @@ class SuperServeApp(App):
         if name == "/transparent":
             await self.chat_log.mount(Note(self.transparency(text.split()[1:])))
             return
+        if name == "/animations":
+            await self.chat_log.mount(Note(self.animations(text.split()[1:])))
+            return
         notes = []
         if name == "/sessions":
             found = config.list_sessions(limit=15)
@@ -1909,14 +2342,8 @@ class SuperServeApp(App):
     def transparency(self, args):
         """/transparent [on|off]: switch it (saved for next time); no word
         switches it over."""
-        word = args[0].lower() if args else ""
-        if word in ("on", "true", "yes"):
-            on = True
-        elif word in ("off", "false", "no"):
-            on = False
-        elif not word:
-            on = not self.has_class("-transparent")
-        else:
+        on = ui.on_off(args, self.has_class("-transparent"))
+        if on is None:
             return "  [dim]/transparent on, /transparent off, or /transparent to switch[/]"
         self._transparent(on)
         try:
@@ -1934,6 +2361,7 @@ class SuperServeApp(App):
         self.thinking = None
         self.tool_lines = []
         self.last_stats = {}
+        self._tweens.clear()
         self.activity, self.files_read, self.files_changed = [], [], []
         self.session_tokens = 0
         self.started = datetime.now()
@@ -1965,7 +2393,7 @@ class SuperServeApp(App):
                 source = {"role": "assistant", "text": str(m.get("content") or "")}
                 for part in split_code(source["text"]):
                     if part[0] == "md":
-                        md = Markdown(part[1])
+                        md = ReplyMarkdown(part[1])
                         md.reply_source = source
                         self.chat_log.mount(md)
                     else:
@@ -2141,6 +2569,7 @@ class SuperServeApp(App):
             self.cancel.trigger()
         if self.running:
             self.set_state("wait", "force-stopping")
+        self.border.flash()
         self._force_stop()
 
     @work(thread=True, group="force")

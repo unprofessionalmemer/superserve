@@ -268,6 +268,29 @@ def answers_summary(output):
     return " · ".join(picked) if picked else (lines[0] if lines else "")
 
 
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+STILL = "⋯"  # in place of a spinner while animations are off
+
+
+def animations_on():
+    from . import config
+    try:
+        return bool(config.get("animations"))
+    except Exception:
+        return True
+
+
+def on_off(args, current):
+    """True or False for "on" / "off" (and the like), the opposite of
+    `current` when no word is given, or None for anything else."""
+    word = args[0].lower() if args else ""
+    if word in ("on", "true", "yes"):
+        return True
+    if word in ("off", "false", "no"):
+        return False
+    return (not current) if not word else None
+
+
 class RichRenderer:
     """Renders the agent's streamed reply as markdown while it arrives.
 
@@ -288,6 +311,7 @@ class RichRenderer:
         self._lock = threading.RLock()
         self.reason = ""          # a thinking model's reasoning, while it thinks
         self._reason_since = None
+        self.spinner = animations_on()
 
     # -- live region ---------------------------------------------------------
     def _render(self):
@@ -314,7 +338,9 @@ class RichRenderer:
         elif self._label is not None:
             elapsed = time.monotonic() - self._since
             if elapsed >= self.DELAY:
-                parts.append(Text(f"  ⋯ {self._label} {int(elapsed)}s", style="dim"))
+                mark = (SPINNER[int(time.monotonic() * 10) % len(SPINNER)] if self.spinner
+                        else STILL)
+                parts.append(Text(f"  {mark} {self._label} {int(elapsed)}s", style="dim"))
         return Group(*parts)
 
     def _end_reasoning(self):
@@ -691,6 +717,7 @@ SLASH_COMMANDS = {
     "/limits": "tool limits for this chat: /limits off lifts them, /limits on restores",
     "/forcestop": "stop the model now and free its memory (also Ctrl+K / Esc twice)",
     "/transparent": "full screen: let the terminal's background show through (on / off)",
+    "/animations": "moving lines, spinners, fades and pulses (on / off)",
     "/accel": "accelerated generation: /accel [regular|accelerated|turbo|workflows]",
     "/ref": "add an image from the clipboard (or paste it with Ctrl+V): /ref [file|clear|list]",
     "/clear": "start a fresh conversation",
