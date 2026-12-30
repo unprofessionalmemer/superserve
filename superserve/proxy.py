@@ -38,6 +38,7 @@ DEFAULT_UPSTREAM = "http://127.0.0.1:11434"
 
 # Strip fenced code blocks and surrounding prose so a Json tool call nested in a
 # ```json ... ``` fence (or wrapped in extra text) is still recognized.
+HEALTH_PATH = "/superserve/health"  # answered by the proxy itself, Ollama up or not
 _CODE_FENCE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?```\s*$", re.DOTALL)
 
 
@@ -99,11 +100,15 @@ def parse_tool_call(text):
         raise ValueError(f"not a tool call: {text!r}")
     name = obj["name"]
     raw = obj.get("arguments") or obj.get("parameters") or obj.get("args") or {}
-    if isinstance(raw, (dict, list)):
-        args_json = json.dumps(raw)
-    else:
-        args_json = json.dumps(raw)
-    return name, args_json
+    if isinstance(raw, str):
+        # Already JSON text ("{\"command\": \"ls\"}"): don't encode it twice.
+        try:
+            raw = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            raw = {"input": raw}
+    if not isinstance(raw, dict):
+        raw = {"input": raw}
+    return name, json.dumps(raw)
 
 
 def rewrite_tool_response(body, tool_names=None):
@@ -242,8 +247,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             req_obj = json.loads(body)
         except Exception:
             req_obj = {}
+        if not isinstance(req_obj, dict):
+            req_obj = {}  # valid JSON but not a request: forwarded as it is
         want_stream = bool(req_obj.get("stream"))
-        tools = req_obj.get("tools") if isinstance(req_obj, dict) else None
+        tools = req_obj.get("tools")
         tool_names = {((t or {}).get("function") or {}).get("name")
                       for t in tools or [] if isinstance(t, dict)} - {None} or None
 
@@ -354,6 +361,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._proxy()
 
     def do_GET(self):
+        if self.path.rstrip("/") == HEALTH_PATH:
+            self._respond(200, json.dumps({"ok": True, "service": "superserve-proxy"}).encode(),
+                          "application/json")
+            return
         self._proxy()
 
     def log_message(self, fmt, *args):

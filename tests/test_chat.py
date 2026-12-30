@@ -396,7 +396,7 @@ def _steps(n_tool_calls, **limits):
     replies = [_tool_stream(i) for i in range(n_tool_calls)] + [_paste_stream("done")]
     history = [{"role": "user", "content": "keep going"}]
     with mock.patch.object(chat, "_open", lambda u, p: replies.pop(0)), \
-            mock.patch.object(chat.tools, "run_tool", lambda name, args: (True, "ok")):
+            mock.patch.object(chat.tools, "run_tool", lambda name, args, **kw: (True, "ok")):
         return chat.agent_turn("http://h", "m", history, **limits)
 
 

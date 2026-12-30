@@ -9,7 +9,6 @@ Search API key in the BRAVE_API_KEY environment variable.
 Pages are read as plain text (scripts, styles and navigation dropped), in
 pieces that fit the model's context window.
 """
-import gzip
 import html
 import json
 import re
@@ -41,20 +40,43 @@ def _get(url, headers=None, data=None):
         **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            body = resp.read(MAX_DOWNLOAD + 1)
             kind = resp.headers.get("Content-Type", "")
             encoding = (resp.headers.get("Content-Encoding") or "").lower()
             final = resp.geturl()
+            body = _read_body(resp, encoding)
     except urllib.error.HTTPError as e:
         raise WebError(f"{url} answered {e.code} {e.reason}") from e
     except (urllib.error.URLError, OSError) as e:
         reason = getattr(e, "reason", e)
         raise WebError(f"couldn't reach {url} ({reason})") from e
-    if encoding == "gzip":
-        body = gzip.decompress(body)
-    elif encoding == "deflate":
-        body = zlib.decompress(body)
     return body, kind, final
+
+
+def _read_body(resp, encoding):
+    """Up to MAX_DOWNLOAD (+1, to tell it was cut) bytes of the page, unpacked
+    as it arrives when compressed: a big compressed page is cut short like any
+    other, rather than failing because its end was never read."""
+    if encoding not in ("gzip", "deflate"):
+        return resp.read(MAX_DOWNLOAD + 1)
+    unpack = zlib.decompressobj(zlib.MAX_WBITS | 32)  # gzip or zlib header
+    out, first = bytearray(), True
+    try:
+        while len(out) <= MAX_DOWNLOAD:
+            chunk = resp.read(64 * 1024)
+            if not chunk:
+                out += unpack.flush()
+                break
+            try:
+                out += unpack.decompress(chunk, MAX_DOWNLOAD + 1 - len(out))
+            except zlib.error:
+                if not (first and encoding == "deflate"):
+                    raise
+                unpack = zlib.decompressobj(-zlib.MAX_WBITS)  # deflate without a header
+                out += unpack.decompress(chunk, MAX_DOWNLOAD + 1 - len(out))
+            first = False
+    except zlib.error as e:
+        raise WebError(f"couldn't unpack the page ({e})") from e
+    return bytes(out[:MAX_DOWNLOAD + 1])
 
 
 def _get_json(url, headers=None):
@@ -376,16 +398,18 @@ class _TextExtractor(HTMLParser):
         self.parts, self.links = [], []
         self.title = ""
         self._skip = 0
+        self._skip_head = 0  # how much of _skip is <head> (where the real title is)
         self._in_title = False
         self._pre = 0
         self._href = None
         self._link_text = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "title" and not self.title:
-            self._in_title = True  # the page's own title, not an icon's
+        if tag == "title" and not self.title and self._skip == self._skip_head:
+            self._in_title = True  # the page's own title, not an icon's (<svg><title>)
         if tag in self.SKIP:
             self._skip += 1
+            self._skip_head += tag == "head"
             return
         if self._skip:
             return
@@ -411,6 +435,8 @@ class _TextExtractor(HTMLParser):
             self._in_title = False
         if tag in self.SKIP:
             self._skip = max(0, self._skip - 1)
+            if tag == "head":
+                self._skip_head = max(0, self._skip_head - 1)
             return
         if self._skip:
             return

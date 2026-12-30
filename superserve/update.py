@@ -97,7 +97,10 @@ class Source:
         _c, current, _ = self.git("rev-parse", "HEAD")
         _c, latest, _ = self.git("rev-parse", "@{u}")
         _c, counts, _ = self.git("rev-list", "--left-right", "--count", "HEAD...@{u}")
-        ahead, behind = (int(n) for n in (counts.split() or ["0", "0"]))
+        try:
+            ahead, behind = (int(n) for n in counts.split())
+        except ValueError:
+            raise UpdateError(f"couldn't compare with {upstream} (git said {counts!r})") from None
         _c, log, _ = self.git("log", "--oneline", "--no-decorate", "HEAD..@{u}")
         return {"current": current, "latest": latest, "behind": behind, "ahead": ahead,
                 "changes": [line for line in log.splitlines() if line], "upstream": upstream}

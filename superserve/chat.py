@@ -8,6 +8,7 @@ results back, and streams the final answer.
 
 import html
 import http.client
+import inspect
 import itertools
 import json
 import os
@@ -864,45 +865,78 @@ def _bare_tool_call(text):
     return "ask_user", json.dumps(obj)
 
 
+def _object_ends(text, start):
+    """Where the {...} starting at `start` may end: first reading it as JSON
+    (braces inside strings don't count), then by counting braces alone (for
+    JSON a model broke, e.g. unescaped quotes in a docstring)."""
+    ends = []
+    depth, in_string, escaped = 0, False, False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                ends.append(i)
+                break
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                if i not in ends:
+                    ends.append(i)
+                break
+    return ends
+
+
+def _inline_call_at(candidate):
+    """The tool call written as `candidate` ({...}), or None."""
+    if not looks_like_tool_call(candidate) and '"""' in candidate:
+        # Python docstrings written into JSON without escaping: \"\"\"
+        repaired = candidate.replace('"""', '\\"\\"\\"')
+        if looks_like_tool_call(repaired):
+            candidate = repaired
+    if looks_like_tool_call(candidate):
+        try:
+            return parse_tool_call(candidate)
+        except Exception:
+            return None
+    return _bare_tool_call(candidate)
+
+
 def _all_inline_tool_calls(text):
     """Return a list of (name, args_json) for every {...} JSON tool call in text.
 
     Robust to markdown fences (```json ... ```) and prose surrounding the
-    JSON, which the model sometimes emits."""
+    JSON, which the model sometimes emits. A stray "{" in the prose doesn't
+    stop the search for calls after it."""
     calls = []
-    # Find every '{' that could start a JSON object and parse it outward.
-    rest = text
-    start = rest.find("{")
-    while start != -1:
-        depth = 0
-        end = None
-        for i in range(start, len(rest)):
-            if rest[i] == "{":
-                depth += 1
-            elif rest[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
-        if end is None:
-            break
-        candidate = rest[start : end + 1]
-        if not looks_like_tool_call(candidate) and '"""' in candidate:
-            # Python docstrings written into JSON without escaping: \"\"\"
-            repaired = candidate.replace('"""', '\\"\\"\\"')
-            if looks_like_tool_call(repaired):
-                candidate = repaired
-        if looks_like_tool_call(candidate):
-            try:
-                calls.append(parse_tool_call(candidate))
-            except Exception:
-                pass
+    pos = text.find("{")
+    while pos != -1:
+        ends = _object_ends(text, pos)
+        for end in ends:
+            call = _inline_call_at(text[pos:end + 1])
+            if call:
+                calls.append(call)
+                pos = end  # go on after this call
+                break
         else:
-            bare = _bare_tool_call(candidate)
-            if bare:
-                calls.append(bare)
-        rest = rest[end + 1 :]
-        start = rest.find("{")
+            if ends:
+                pos = min(ends)  # other JSON: what's inside it isn't a call either
+        pos = text.find("{", pos + 1)
     return calls
 
 
@@ -1439,16 +1473,17 @@ def agent_turn(*args, max_steps=MAX_AGENT_TURNS, tool_limits=None, **kwargs):
     first time (sending again goes ahead). While a local model works, memory
     is watched: if it runs out, the model is force-stopped and RuntimeError
     says so, rather than letting the computer freeze."""
-    host, model = args[0], args[1]
+    call = _TURN_SIGNATURE.bind(*args, max_steps=max_steps, **kwargs).arguments
+    host, model = call["host"], call["model"]
     local = memory.is_local(host) and not providers.is_cloud(model)
     if local:
         warning = memory.too_big(host, model)
         if warning and (host, model) not in _warned_big:
             _warned_big.add((host, model))
             raise RuntimeError(warning)
-    if len(args) < 6 and kwargs.get("cancel") is None:
-        kwargs["cancel"] = Cancel()  # so the watchdog can stop the reply
-    cancel = args[5] if len(args) >= 6 else kwargs["cancel"]
+    if call.get("cancel") is None:
+        call["cancel"] = Cancel()  # so the watchdog can stop the reply
+    cancel = call["cancel"]
 
     def out_of_memory():
         cancel.trigger()
@@ -1456,7 +1491,7 @@ def agent_turn(*args, max_steps=MAX_AGENT_TURNS, tool_limits=None, **kwargs):
     watchdog = memory.Watchdog(out_of_memory).start() if local else None
     token = tools.LIMITS.set(tool_limits) if tool_limits is not None else None
     try:
-        return _agent_turn(*args, max_steps=max_steps, **kwargs)
+        return _agent_turn(**call)
     except (KeyboardInterrupt, RuntimeError, OSError):
         if watchdog is not None and watchdog.fired:
             raise RuntimeError(
@@ -1524,6 +1559,7 @@ def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats
     nudged = 0   # times it was told to carry on
     empty = 0    # empty replies (thinking only) it was asked to redo
     cut_off = False  # a reply was cut off by a full context window
+    capped = 0  # replies cut off by max_tokens it was asked to carry on
     stalled = 0  # of those, in a row without it doing anything
     applied = 0  # replies whose code blocks and commands SuperServe carried out
     ran = set()  # commands carried out from replies: never twice in a turn
@@ -1580,6 +1616,23 @@ def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats
                 "Carry on without repeating yourself: make the tool call you need, or "
                 "give your answer.")})
             continue
+        if response.get("_finish") == "length" and max_tokens and not calls:
+            # It hit its own length cap (helpers have one) mid-reply.
+            content = response["choices"][0]["message"].get("content") or ""
+            if content:
+                history.append({"role": "assistant", "content": content})
+            capped += 1
+            if capped <= 2:
+                history.append({"role": "user", "content": AUTO_PREFIX + (
+                    f"Your reply reached its length limit ({max_tokens} tokens) and was cut "
+                    "off. Carry on from where it stopped, more briefly. Write a long file in "
+                    "parts: a short write first, then edits that add the rest.")})
+                if out:
+                    out.line("the reply hit its length limit: asking it to carry on", "dim")
+                continue
+            if out:
+                out.line("the reply was cut off at its length limit", "dim")
+            return content + "\n\n(cut off: the reply reached its length limit)"
         if response.get("_finish") == "length" and not max_tokens and not cut_off:
             # The conversation filled the context window mid-reply.
             cut_off = True
@@ -1762,6 +1815,9 @@ def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats
         seen |= read_now
     return None  # hit the turn cap
 
+
+
+_TURN_SIGNATURE = inspect.signature(_agent_turn)  # what agent_turn() accepts
 
 def _path_key(path):
     if not path:
@@ -2202,7 +2258,7 @@ def _run_tool(host, name, args, cancel=None):
             return True, references.describe_file(host, path, cancel=cancel)
         except references.RefError as e:
             return False, f"Error: {e}"
-    return tools.run_tool(name, args)
+    return tools.run_tool(name, args, cancel=cancel)
 
 
 def _carry_out(actions, history, confirm, out, cancel):
@@ -2229,7 +2285,7 @@ def _carry_out(actions, history, confirm, out, cancel):
             if confirm is None or confirm(name, args):
                 if out:
                     out.wait(f"running {name}")
-                ok, output = tools.run_tool(name, args)
+                ok, output = tools.run_tool(name, args, cancel=cancel)
                 if out:
                     out.tool_result(name, ok, output)
                 if name in ("write", "edit") and _succeeded(output):

@@ -124,10 +124,13 @@ def is_ollama_running(silent=False):
 
 
 def is_proxy_running():
-    """Return True if the SuperServe proxy is listening on PROXY_ENDPOINT."""
+    """Return True if the SuperServe proxy is listening on PROXY_ENDPOINT,
+    whether or not Ollama behind it is up."""
     try:
-        with urllib.request.urlopen(f"{PROXY_ENDPOINT}/v1/models", timeout=3) as r:
+        with urllib.request.urlopen(f"{PROXY_ENDPOINT}/superserve/health", timeout=3) as r:
             return r.status == 200
+    except urllib.error.HTTPError:
+        return True  # it answered: an older proxy passes the check on to Ollama
     except Exception:
         return False
 
@@ -797,7 +800,10 @@ def cmd_models_rm(args):
     chosen, missing = [], []
     for name in args.names:
         match = details.get(name) or details.get(f"{name}:latest")
-        (chosen.append(match) if match else missing.append(name))
+        if not match:
+            missing.append(name)
+        elif match not in chosen:  # named twice: counted and deleted once
+            chosen.append(match)
     for name in missing:
         ui.console.print(f"[yellow]{name} isn't downloaded[/] (see them with: superserve models)")
     if not chosen:

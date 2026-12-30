@@ -14,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 # Fail-safe limits, consistent with a defensive local agent.
@@ -449,12 +450,13 @@ def canonical(name, args):
     return name, args
 
 
-def run_tool(name, arguments):
-    """Execute a tool by name with its arguments dict. Returns (ok, text_output)."""
+def run_tool(name, arguments, cancel=None):
+    """Execute a tool by name with its arguments dict. Returns (ok, text_output).
+    A command stops when `cancel` (a chat.Cancel) is set: KeyboardInterrupt."""
     name, arguments = canonical(name, arguments)
     try:
         if name == "bash":
-            return True, _bash(arguments)
+            return True, _bash(arguments, cancel)
         if name == "read":
             return True, _read(arguments)
         if name == "write":
@@ -535,7 +537,27 @@ def _kill_group(proc):
         proc.kill()
 
 
-def _bash(args):
+def _finish_killed(proc):
+    """Collect a killed command, without waiting forever: something it
+    started may have left the process group and still hold its output open."""
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except (OSError, AttributeError):
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+CANCEL_CHECK = 0.2  # seconds between looks at the stop button while a command runs
+
+
+def _bash(args, cancel=None):
     command = args.get("command", "")
     if not command.strip():
         return "Error: empty command."
@@ -557,15 +579,28 @@ def _bash(args):
                                 cwd=os.getcwd(), env=env, start_new_session=True)
     except (FileNotFoundError, NotADirectoryError) as e:
         return f"Error: {e}"
+    deadline = None if timeout is None else time.monotonic() + timeout
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        while True:
+            wait = CANCEL_CHECK if cancel is not None else None
+            if deadline is not None:
+                left = max(deadline - time.monotonic(), 0)
+                wait = left if wait is None else min(wait, left)
+            try:
+                stdout, stderr = proc.communicate(timeout=wait)
+                break
+            except subprocess.TimeoutExpired:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+                if cancel is not None and cancel.is_set():
+                    raise KeyboardInterrupt from None  # Esc: stop it now
     except subprocess.TimeoutExpired:
         _kill_group(proc)
-        proc.communicate()
+        _finish_killed(proc)
         return f"Error: command timed out after {timeout}s."
-    except BaseException:  # Ctrl+C, or the chat closing: don't leave it running
+    except BaseException:  # Esc, Ctrl+C, or the chat closing: don't leave it running
         _kill_group(proc)
-        proc.wait()
+        _finish_killed(proc)
         raise
     out = (stdout or "") + (stderr or "")
     if len(out) > max_output:

@@ -190,7 +190,7 @@ def set_key(provider, key, url=None):
                          f"({', '.join(known())}); add another OpenAI-compatible service "
                          f"with: superserve providers add {provider} <address>")
     if url and not url.startswith(("http://", "https://")):
-        raise ValueError(f"the address must start with https:// (got {url!r})")
+        raise ValueError(f"the address must start with https:// or http:// (got {url!r})")
     data = _stored()
     entry = dict(data.get(provider) or {})
     if key:

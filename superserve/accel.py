@@ -161,7 +161,8 @@ class Agent:
         return names or list(READ_ONLY)
 
     def available_in(self, profile_name):
-        return is_active(profile_name) and (not self.profiles or profile_name in self.profiles)
+        return is_active(profile_name) and (self.profiles is None
+                                            or profile_name in self.profiles)
 
 
 BUILTIN_AGENTS = [
@@ -232,10 +233,13 @@ def parse_agent_file(text, source="user", path=None):
     if not name or not description:
         return None
     tools = tuple(_split_list(meta["tools"])) if meta.get("tools") else None
-    profiles = tuple(p for p in _split_list(meta.get("profiles", "")) if p in PROFILES)
+    # Listed profiles limit where it's offered: names that aren't profiles
+    # (typos) leave it in fewer places, never in all of them.
+    profiles = (tuple(p for p in _split_list(meta["profiles"]) if p in PROFILES)
+                if meta.get("profiles") else None)
     return Agent(name=name, description=description, prompt=m.group(2).strip(),
                  tools=tools, model=meta.get("model", "").strip("'\"") or None,
-                 profiles=profiles or None, source=source, path=str(path) if path else None)
+                 profiles=profiles, source=source, path=str(path) if path else None)
 
 
 def _load_dir(directory, source):
@@ -561,11 +565,12 @@ def files_in_task(task, cwd, budget):
         try:
             if os.path.getsize(path) > budget:
                 continue
-            text = open(path, encoding="utf-8").read()
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
         except (OSError, UnicodeDecodeError):
             continue
         if sum(len(t) for _, t in found) + len(text) > budget:
-            break
+            continue  # too big for what's left; a smaller file may still fit
         found.append((name, text))
     return found
 
@@ -711,42 +716,82 @@ def _top_names(tree):
 _BUILTINS = set(dir(__import__("builtins"))) | {"__file__", "__name__", "__doc__"}
 
 
-def _undefined_names(tree, rel):
-    """Names a function uses that nothing defines (parameters, locals,
-    module names, builtins): usually a half-finished change."""
-    module_names = _top_names(tree)
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _own_nodes(scope):
+    """The nodes of a module, function or class body that belong to it, not
+    to the functions and classes inside it (those are yielded themselves,
+    without what's in them)."""
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        stack = list(scope.body) + [scope.args]
+    else:
+        stack = list(scope.body)
+    while stack:
+        node = stack.pop()
+        yield node
+        if not isinstance(node, _SCOPES):
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _bound(scope):
+    """Names bound in a scope itself: parameters, assignments, imports,
+    nested def / class names, except / with / match targets."""
+    names = set()
+    for node in _own_nodes(scope):
+        if isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, _SCOPES):
+            names.add(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for a in node.names:
-                module_names.add((a.asname or a.name).split(".")[0])
+                names.add((a.asname or a.name).split(".")[0])
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+    return names
+
+
+def _undefined_names(tree, rel):
+    """Names a function uses that nothing defines (its own names, those of
+    the functions around it, module names, builtins): usually a
+    half-finished change."""
+    if any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+           for n in ast.walk(tree)):
+        return []  # "from x import *": what it brings in can't be told
+    module_names = _bound(tree)
+    for node in ast.walk(tree):  # global / nonlocal anywhere name module-level things
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
             module_names.update(node.names)
     problems = []
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        defined = set()
-        for node in ast.walk(fn):
-            if isinstance(node, ast.arg):
-                defined.add(node.arg)
-            elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                defined.add(node.id)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                defined.add(node.name)
-            elif isinstance(node, ast.ExceptHandler) and node.name:
-                defined.add(node.name)
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                for a in node.names:
-                    defined.add((a.asname or a.name).split(".")[0])
-        missing = {}
-        for node in ast.walk(fn):
-            if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-                    and node.id not in defined and node.id not in module_names
-                    and node.id not in _BUILTINS):
-                missing.setdefault(node.id, node.lineno)
-        for name, line in missing.items():
-            problems.append(f"{rel} line {line}: {fn.name} uses {name}, which isn't "
-                            "defined (missing parameter or import?)")
+
+    def visit(scope, outer):
+        """Check the functions in `scope`; `outer` holds the names of the
+        functions around them (a class body's names aren't seen inside its
+        methods, so classes pass theirs on unchanged)."""
+        for node in _own_nodes(scope):
+            if isinstance(node, ast.ClassDef):
+                visit(node, outer)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                seen = outer | _bound(node)
+                missing = {}
+                for n in _own_nodes(node):
+                    if (isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                            and n.id not in seen and n.id not in module_names
+                            and n.id not in _BUILTINS):
+                        missing.setdefault(n.id, n.lineno)
+                for name, line in sorted(missing.items(), key=lambda x: x[1]):
+                    problems.append(f"{rel} line {line}: {node.name} uses {name}, which "
+                                    "isn't defined (missing parameter or import?)")
+                visit(node, seen)
+    visit(tree, set())
     return problems
 
 
@@ -1243,6 +1288,8 @@ def run_tool(args, session, out=None, cancel=None):
                                                  include_project=session.project_agents)}
     default_name = args.get("agent") or prof["default_agent"]
 
+    picked = []  # every agent that will run: their models are the helpers' models
+
     def pick(name):
         name = (name or default_name or "worker").strip()
         agent = agents.get(name)
@@ -1250,6 +1297,7 @@ def run_tool(args, session, out=None, cancel=None):
             raise ValueError(f"unknown agent {name!r}; available: {', '.join(sorted(agents))}")
         if not agent.available_in(session.profile):
             raise ValueError(f"agent {name!r} isn't available in the {session.profile} profile")
+        picked.append(agent)
         return agent
 
     try:
@@ -1262,6 +1310,7 @@ def run_tool(args, session, out=None, cancel=None):
             plan = [(pick(j.get("agent")), j["task"]) for j in jobs[:8]]
         elif mode == "goal":
             plan = None
+            pick(None)  # the goal's parts go to the default agent
         else:
             plan = None
             wf = args["workflow"]
@@ -1279,7 +1328,7 @@ def run_tool(args, session, out=None, cancel=None):
         return False, f"Error: {e}"
 
     run = Run(session, out, cancel)
-    names = {run.model} | {a.model for a, _ in (plan or []) if a.model}
+    names = {run.model} | {a.model for a in picked if a.model}
     started = time.monotonic()
     done = threading.Event()
     watcher = threading.Thread(target=run._watch_cancel, args=(done,), daemon=True)

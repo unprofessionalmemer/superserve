@@ -1967,7 +1967,10 @@ class SuperServeApp(App):
                     self.current_md = None
                     if "context window" in str(event[1]):
                         self.ctx_pulse_at = time.monotonic()  # the chat was squeezed
-                    await self.chat_log.mount(Note(event[1], "info"))
+                    # Plain text in its own colour: an error message can hold
+                    # brackets that markup would eat (or choke on).
+                    await self.chat_log.mount(Note(Text(str(event[1]), style=event[2] or ""),
+                                                   "info"))
         finally:
             self._draining = False
 
@@ -2277,11 +2280,19 @@ class SuperServeApp(App):
         """Send a message from the user (typed, or picked from a menu).
         `shown` is the widget the chat shows for it (default: the text)."""
         self.current_md = None
-        message = self.session.user_message(text)
-        self._show_references()
-        await self.chat_log.mount(shown or UserMessage(text, message.get("references")))
-        self.chat_log.scroll_end(animate=False)
-        self.chat_log.anchor()
+        # Busy from now on, before anything awaits: a second Enter in the
+        # meantime must not start a second reply.
+        self.running = True
+        self.cancel = chat.Cancel()
+        try:
+            message = self.session.user_message(text)
+            self._show_references()
+            await self.chat_log.mount(shown or UserMessage(text, message.get("references")))
+            self.chat_log.scroll_end(animate=False)
+            self.chat_log.anchor()
+        except BaseException:
+            self.running, self.cancel = False, None
+            raise
         self.run_agent(message)
 
     async def _slash(self, text):
@@ -2409,7 +2420,8 @@ class SuperServeApp(App):
                     if content == chat.DECLINED_MESSAGE:
                         line.set_result("declined", "yellow")
                     else:
-                        line.set_result(*_result_summary(line.tool, True, content))
+                        line.set_result(*_result_summary(line.tool, chat._succeeded(content),
+                                                         content))
         self.chat_log.scroll_end(animate=False)
 
     @work(thread=True, exclusive=True, group="agent")
@@ -2417,7 +2429,7 @@ class SuperServeApp(App):
         session = self.session
         before = len(session.history)
         session.history.append(message)
-        self.cancel = chat.Cancel()
+        self.cancel = self.cancel or chat.Cancel()
         self.running = True
         out = TuiRenderer(self)
         turn_stats = {}
@@ -2443,7 +2455,7 @@ class SuperServeApp(App):
         except Exception as e:  # noqa: BLE001 - a broken reply mustn't close the app
             del session.history[before:]
             text = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
-            self.events.append(("note", f"⚠ {text}", None))
+            self.events.append(("note", f"⚠ {text}", "red"))
         finally:
             self.events.append(("end",))
             self.running = False
