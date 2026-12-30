@@ -905,3 +905,24 @@ def test_inline_chat_explains_transparent():
     chat._handle_slash("/transparent", chat.ChatSession("m", "http://h"), say=said.append)
     assert "full-screen" in said[0]
 
+
+# ---- spinning up ----
+
+def test_a_cold_model_says_spinning_up_until_it_writes(monkeypatch):
+    monkeypatch.setattr(chat, "_cold", lambda host, model: True)
+
+    async def t(pilot, app):
+        app.load_seconds = 12.0
+        await _send(pilot, app, "hello")
+        await _until(pilot, lambda: app.state_label == chat.SPINNING_UP and app.query(tui.Thinking))
+        await pilot.pause(0.2)
+        status = _plain(app.query_one("#status-left"))
+        assert "spinning up test-model" in status and "took 12s last time" in status
+        assert app._top_word() == ("Spinning up", "up")
+        assert "spinning up" in _plain(app.query_one(tui.Thinking))
+        await _until(pilot, lambda: app.state in ("stream", "idle"))
+        assert app.state_label != chat.SPINNING_UP
+        await _until(pilot, lambda: not app.running)
+        await pilot.pause(0.3)
+    _run([Delayed(_text_reply("Hi."), 1.2)], t)
+

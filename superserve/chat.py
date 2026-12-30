@@ -1417,6 +1417,16 @@ def _project_file(reply, history, need_code):
     return None
 
 
+SPINNING_UP = "spinning up"  # the wait while a model is loaded into memory
+
+
+def _cold(host, model):
+    """Whether a local model isn't in memory yet, so the first reply waits for
+    it to load."""
+    return (memory.is_local(host) and not providers.is_cloud(model)
+            and model_runtime(host, model) is None)
+
+
 _warned_big = set()  # models the user was told are too big: the next try goes ahead
 
 
@@ -1528,9 +1538,11 @@ def _agent_turn(host, model, history, confirm=None, out=None, cancel=None, stats
         from . import references
         sees = sees_images(host, model)
         references.prepare(history, host, sees, out, cancel)
+    first_wait = SPINNING_UP if out and _cold(host, model) else "thinking"
     for _ in (itertools.count() if max_steps is None else range(max_steps)):
         if out:
-            out.wait("thinking")
+            out.wait(first_wait)
+            first_wait = "thinking"  # loaded after the first reply
         response = _stream_chat(f"{host}/v1/chat/completions",
                                 _make_request(model, history, True, allowed=known, extra=extra,
                                               max_tokens=max_tokens, sees_images=sees),

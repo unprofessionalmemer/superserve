@@ -39,6 +39,8 @@ from textual.widgets.option_list import Option
 from . import accel, chat, config, providers, title, tools, ui
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPIN_UP = "◜◠◝◞◡◟"          # the model loading into memory
+SPIN_UP_COLOR = "#c792ea"
 
 KEYS_HELP = (
     ("Enter", "send"),
@@ -315,7 +317,10 @@ class Thinking(Static):
         reason = self.reason.strip()
         t = Text()
         if not self.done:
-            t.append(f"{spin} {self.label} {ui.fmt_seconds(seconds)}", style="yellow")
+            if self.label == chat.SPINNING_UP:
+                spin = SPIN_UP[int(time.monotonic() * 8) % len(SPIN_UP)]
+            style = SPIN_UP_COLOR if self.label == chat.SPINNING_UP else "yellow"
+            t.append(f"{spin} {self.label} {ui.fmt_seconds(seconds)}", style=style)
             if reason:
                 lines = reason.splitlines()
                 tail = "\n".join(lines[-self.TAIL:])
@@ -1222,6 +1227,8 @@ class SuperServeApp(App):
             self.state_since = time.monotonic()
         if state in ("confirm", "question"):
             title.current().set(title.NEEDS_YOU)
+        elif state == "wait" and label == chat.SPINNING_UP:
+            title.current().set("Spinning up")
         elif state in ("wait", "stream"):
             title.current().set(self.verb)
         else:
@@ -1232,7 +1239,14 @@ class SuperServeApp(App):
         left = Text()
         elapsed = time.monotonic() - self.state_since
         spin = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
-        if self.state == "wait":
+        if self.state == "wait" and self.state_label == chat.SPINNING_UP:
+            up = SPIN_UP[int(time.monotonic() * 8) % len(SPIN_UP)]
+            left.append(f"{up} spinning up ", style=f"bold {SPIN_UP_COLOR}")
+            left.append(self.session.model, style=SPIN_UP_COLOR)
+            left.append(f" {ui.fmt_seconds(elapsed)}", style=SPIN_UP_COLOR)
+            left.append(f" · took {ui.fmt_seconds(self.load_seconds)} last time"
+                        if self.load_seconds else " · loading it into memory", style="dim")
+        elif self.state == "wait":
             left.append(f"{spin} {self.state_label} {ui.fmt_seconds(elapsed)}", style="yellow")
         elif self.state == "stream":
             tps = self.live_tokens / self.live_seconds if self.live_seconds > 0.3 else 0
@@ -1271,13 +1285,15 @@ class SuperServeApp(App):
     # -- details: top bar and side panel ---------------------------------------
     # The word in the top bar, "(Fiddling) SuperServe", fades in and out.
     PULSE = 1.6                   # seconds for one fade out and back in
-    WORD_COLORS = {"work": (95, 215, 255), "you": (255, 200, 60)}
+    WORD_COLORS = {"work": (95, 215, 255), "you": (255, 200, 60), "up": (199, 146, 234)}
     DIM = (70, 70, 80)
 
     def _top_word(self):
         """("Fiddling", "work"), ("Needs you", "you"), or None when idle."""
         if self.state in ("confirm", "question"):
             return title.NEEDS_YOU, "you"
+        if self.state == "wait" and self.state_label == chat.SPINNING_UP:
+            return "Spinning up", "up"
         if self.running:
             return self.verb, "work"
         return None
@@ -1560,7 +1576,7 @@ class SuperServeApp(App):
         self.refresh_details()
 
     # -- the thinking block in the chat ----------------------------------------
-    THINKING_LABELS = ("thinking", "loading the model", "preparing a tool call")
+    THINKING_LABELS = ("thinking", chat.SPINNING_UP, "preparing a tool call")
     THINKING_DELAY = 0.4  # seconds before the block appears, so quick steps don't flicker
 
     def _spin(self):
@@ -1976,7 +1992,7 @@ class SuperServeApp(App):
         loaded_before = (providers.is_cloud(session.model)
                          or chat.model_runtime(session.host, session.model) is not None)
         self.verb = title.pick_verb(self.verb)  # a new word each turn
-        self.set_state("wait", "thinking" if loaded_before else "loading the model")
+        self.set_state("wait", "thinking" if loaded_before else chat.SPINNING_UP)
         try:
             reply = chat.agent_turn(session.host, session.model, session.history,
                                     self.confirm, out, cancel=self.cancel, stats=turn_stats,

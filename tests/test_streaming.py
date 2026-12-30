@@ -289,3 +289,35 @@ def test_inline_chat_goes_on_after_a_broken_connection(monkeypatch, capsys):
         chat.chat_loop("m", host="http://h")
     out = capsys.readouterr().out
     assert "lost the connection" in out and "Back." in out
+
+
+def test_only_the_first_wait_of_a_cold_model_is_spinning_up(monkeypatch):
+    monkeypatch.setattr(chat, "_cold", lambda host, model: True)
+    waits = []
+
+    class Out:
+        def wait(self, label="thinking"): waits.append(label)
+        def text(self, frag): pass
+        def line(self, *a, **k): pass
+        def tool_call(self, *a): pass
+        def tool_result(self, *a): pass
+    replies = [_sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {
+        "name": "ls", "arguments": "{}"}}]}}]}), _text_chunks("Done.")]
+    with mock.patch.object(chat, "_open", lambda url, payload: replies.pop(0)):
+        chat.agent_turn("http://h", "m", [{"role": "user", "content": "list"}], out=Out())
+    assert waits[0] == chat.SPINNING_UP and waits[-1] == "thinking"
+    assert waits.count(chat.SPINNING_UP) == 1
+
+
+def test_cold_means_a_local_model_that_isnt_loaded(monkeypatch):
+    from importlib import reload
+    fresh = reload(chat)
+    try:
+        with mock.patch.object(fresh, "model_runtime", lambda host, model: None):
+            assert fresh._cold("http://127.0.0.1:11434", "ornith:9b")
+            assert not fresh._cold("http://127.0.0.1:11434", "openai/gpt-5")
+            assert not fresh._cold("http://other:11434", "ornith:9b")
+        with mock.patch.object(fresh, "model_runtime", lambda host, model: {"size": 1}):
+            assert not fresh._cold("http://127.0.0.1:11434", "ornith:9b")
+    finally:
+        reload(chat)

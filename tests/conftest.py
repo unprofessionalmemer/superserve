@@ -76,3 +76,11 @@ def no_real_clipboard_reads(monkeypatch):
     reaches the real one: by default it looks empty. A test fakes it."""
     from superserve import references
     monkeypatch.setattr(references, "_run", lambda cmd, timeout=10: (1, b"", "empty in tests"))
+
+
+@pytest.fixture(autouse=True)
+def models_already_loaded(monkeypatch):
+    """Tests don't ask the real server whether a model is in memory: it is,
+    unless a test says otherwise."""
+    from superserve import chat
+    monkeypatch.setattr(chat, "_cold", lambda host, model: False)
