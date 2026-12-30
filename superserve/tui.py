@@ -1482,9 +1482,13 @@ class SuperServeApp(App):
         self.refresh_details()
 
     def _paint_border(self):
+        width = self.input.size.width
+        if width != getattr(self, "_edge_width", None):
+            # The window or the side panel changed size: the line must follow.
+            self._edge_width = width
+            self.border.dirty = True
         if not self.border.needs_frame(self.running):
             return
-        width = self.input.size.width
         color, top, bottom = self.border.frame(width, self.running)
         self._w("edge").update(top)
         self.input.styles.border_bottom = ("heavy", color)

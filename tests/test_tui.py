@@ -802,3 +802,18 @@ def test_long_selections_are_cut_short_in_the_line():
     assert line.text.endswith("> " + ("word " * 100).strip())   # all of it is sent
     assert tui.elaborated(line.text) == ("word " * 100).strip()
     assert tui.elaborated("just a message") is None
+
+
+def test_input_edge_follows_the_window_size():
+    def edge(app):
+        return len(app.query_one("#edge").content.plain)
+
+    async def t(pilot, app):
+        await pilot.pause(0.3)
+        assert edge(app) == app.input.size.width
+        small = edge(app)
+        await pilot.resize_terminal(260, 50)  # maximized
+        await _until(pilot, lambda: edge(app) == app.input.size.width > small)
+        await pilot.resize_terminal(90, 30)
+        await _until(pilot, lambda: edge(app) == app.input.size.width < small)
+    _run([], t, size=(120, 40))
