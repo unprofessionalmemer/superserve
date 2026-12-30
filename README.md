@@ -401,8 +401,17 @@ and `web_fetch` reads a page as plain text (long pages in pieces).
 
 A **reference** is an image you give the agent: a screenshot of an error, a
 design to copy, a diagram. Copy the image (or take a screenshot to the
-clipboard), then press **Ctrl+R** in the full-screen chat, or type `/ref` in
-either chat. It goes with your next message, and you can add several.
+clipboard), then **paste it with Ctrl+V** in either chat, or type `/ref`
+(Ctrl+R also works in the full-screen chat). It goes with your next message,
+and you can add several.
+
+- **Pasting:** Ctrl+V adds the clipboard's image; when there's no image, it
+  pastes the clipboard's text as usual. Image files pasted in the terminal's
+  own way (copied in a file manager, or dragged onto the terminal) become
+  references too, as long as the paste is nothing but full paths to images.
+  Terminals that take Ctrl+V for themselves (on macOS, Cmd+V) send nothing
+  when the clipboard holds only an image: SuperServe takes that as a cue to
+  look for one.
 
 - `/ref` takes the image on the clipboard; `/ref path/to/image.png` adds a
   file instead; `/ref list` shows what's waiting; `/ref clear` removes them.

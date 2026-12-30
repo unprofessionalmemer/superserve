@@ -2347,11 +2347,30 @@ def chat_loop(model, host=DEFAULT_HOST, system=None, auto_approve=False, resume=
                      f"⚡ {session.profile}</style>")
         limits = (" · <style fg='ansiyellow'>no tool limits</style>"
                   if session.unlimited else "")
+        n = len(session.references)
+        if n:
+            limits += f" · <style fg='ansicyan'>⎘ {n} reference{'s' * (n != 1)}</style>"
         return HTML(f" <b>{escape(session.model)}</b>{speed} · "
                     f"{escape(ui.short_path(session.cwd))}"
                     f" · {approve}{limits} · Alt+Enter new line · /help ")
 
-    prompt = ui.make_prompt(config.history_path(), toolbar)
+    def add_images(paths):
+        """References from pasted image files, or the clipboard (None)."""
+        from rich.markup import escape
+        from . import references
+        added, lines = False, []
+        for path in paths or [None]:
+            try:
+                ref = session.add_reference(path)
+            except references.RefError as e:
+                lines.append(f"  [yellow]couldn't add a reference:[/] {escape(str(e))}")
+                continue
+            added = True
+            lines.append(f"  [cyan]⎘ {escape(references.label(ref, len(session.references)))}"
+                         "[/] [dim]goes with your next message (/ref clear to remove)[/]")
+        return added, lines
+
+    prompt = ui.make_prompt(config.history_path(), toolbar, add_images)
     ui.welcome(session.model, session.cwd, auto_approve, resumed=resume)
 
     while True:

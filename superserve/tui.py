@@ -54,6 +54,8 @@ KEYS_HELP = (
     ("Ctrl+B", "show / hide the side panel"),
     ("Ctrl+T", "toggle auto-approve"),
     ("Ctrl+L", "new conversation"),
+    ("Ctrl+V", "paste: an image on the clipboard (or image files) becomes a reference, "
+               "text is pasted as usual"),
     ("Ctrl+R", "add the image on the clipboard as a reference (/ref)"),
     ("Ctrl+Q", "quit (Ctrl+D on an empty line too)"),
 )
@@ -521,6 +523,39 @@ class ChatInput(TextArea):
         self.hist_pos = None
         self.draft = ""
         self._last_escape = 0.0
+
+    def action_paste(self):
+        """Ctrl+V: an image on the clipboard becomes a reference; otherwise
+        the clipboard's text is pasted."""
+        if self.read_only:
+            return
+        paste = getattr(self.app, "paste_clipboard", None)
+        if paste is None:
+            super().action_paste()
+            return
+        paste(text_too=True)
+
+    def insert_pasted(self, text):
+        if text and (result := self._replace_via_keyboard(text, *self.selection)):
+            self.move_cursor(result.end_location)
+
+    async def _on_paste(self, event: events.Paste) -> None:
+        """A paste from the terminal: image files it names (copied in a file
+        manager, or dragged in) become references. An empty paste may mean
+        the clipboard holds only an image (some terminals send nothing)."""
+        app = self.app
+        if hasattr(app, "paste_clipboard") and not self.read_only:
+            from . import references
+            paths = references.image_paths(event.text)
+            if paths or not event.text.strip():
+                event.stop()
+                event.prevent_default()
+                if paths:
+                    app.add_reference_files(paths)
+                else:
+                    app.paste_clipboard(text_too=False)
+                return
+        await super()._on_paste(event)
 
     def _set_text(self, value):
         self.load_text(value)
@@ -1696,9 +1731,45 @@ class SuperServeApp(App):
         t = Text()
         for n, ref in enumerate(refs, 1):
             t.append(f"⎘ {references.label(ref, n)}   ", style="cyan")
-        t.append("goes with your next message · Ctrl+R add another · /ref clear", style="dim")
+        t.append("goes with your next message · Ctrl+V add another · /ref clear", style="dim")
         box.update(t)
         box.remove_class("empty")
+
+    @work(thread=True, exclusive=True, group="clipboard")
+    def paste_clipboard(self, text_too=True):
+        """Ctrl+V or an empty paste: add the clipboard's image as a reference,
+        or (with `text_too`) paste its text when there's no image."""
+        from . import references
+        try:
+            ref = self.session.add_reference()
+        except references.RefError as e:
+            text = references.clipboard_text() if text_too else ""
+            if not text and text_too:
+                text = self.clipboard  # what was copied inside the app
+            if text:
+                self.call_from_thread(self.input.insert_pasted, text)
+            else:  # nothing to paste: say why (no image, no clipboard tool, ...)
+                self.call_from_thread(self.notify, f"Nothing pasted: {e}", severity="warning")
+            return
+        self.call_from_thread(self._reference_added, ref)
+
+    @work(thread=True, exclusive=True, group="clipboard")
+    def add_reference_files(self, paths):
+        """Pasted image files (dragged in, or copied in a file manager)."""
+        from . import references
+        for path in paths:
+            try:
+                ref = self.session.add_reference(path)
+            except references.RefError as e:
+                self.call_from_thread(self.notify, f"Couldn't add {os.path.basename(path)}: {e}",
+                                      severity="warning")
+                continue
+            self.call_from_thread(self._reference_added, ref)
+
+    def _reference_added(self, ref):
+        from . import references
+        self._show_references()
+        self.notify(f"Reference {references.label(ref, len(self.session.references))} added")
 
     @work(thread=True, exclusive=True, group="clipboard")
     def action_add_reference(self):

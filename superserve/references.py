@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -163,6 +164,52 @@ def grab_clipboard():
         raise RefError("reading the clipboard isn't supported on Windows yet; use "
                              "/ref <file> instead")
     return _linux_clipboard()
+
+
+def image_paths(text):
+    """The image files a paste names, or None if it's ordinary text. A file
+    manager's copied files and a file dragged onto the terminal arrive as
+    paths (maybe quoted, maybe file:// links), one or several. Only full
+    paths count, so typing "logo.png" stays text."""
+    text = (text or "").strip()
+    if not text or len(text) > 8192:
+        return None
+
+    def image(item):
+        item = item.strip()
+        if item.startswith("file://"):
+            item = urllib.parse.unquote(item[7:])
+        item = os.path.expanduser(item)
+        return item if os.path.isabs(item) and os.path.isfile(item) and _mime_of(item) else None
+    lines = [l for l in text.splitlines() if l.strip()]
+    found = [image(l.strip().strip("'\"")) for l in lines]
+    if all(found):
+        return found
+    try:
+        found = [image(p) for p in shlex.split(text)]
+    except ValueError:
+        return None
+    return found if found and all(found) else None
+
+
+def clipboard_text():
+    """The text on the system clipboard, or "" (for pasting text with Ctrl+V)."""
+    if sys.platform == "darwin":
+        cmds = [["pbpaste"]]
+    elif os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        cmds = [["wl-paste", "--no-newline", "--type", "text"]]  # text only, never image bytes
+    elif os.environ.get("DISPLAY") and shutil.which("xclip"):
+        cmds = [["xclip", "-selection", "clipboard", "-o"]]
+    else:
+        return ""
+    for cmd in cmds:
+        try:
+            code, out, _err = _run(cmd)
+        except RefError:
+            continue
+        if code == 0 and out:
+            return out.decode("utf-8", errors="replace")
+    return ""
 
 
 def _mime_of(path):

@@ -691,7 +691,7 @@ SLASH_COMMANDS = {
     "/limits": "tool limits for this chat: /limits off lifts them, /limits on restores",
     "/forcestop": "stop the model now and free its memory (also Ctrl+K / Esc twice)",
     "/accel": "accelerated generation: /accel [regular|accelerated|turbo|workflows]",
-    "/ref": "add an image from the clipboard to your next message: /ref [file|clear|list]",
+    "/ref": "add an image from the clipboard (or paste it with Ctrl+V): /ref [file|clear|list]",
     "/clear": "start a fresh conversation",
     "/sessions": "list saved conversations",
     "/resume": "continue a saved conversation: /resume <id>",
@@ -699,10 +699,12 @@ SLASH_COMMANDS = {
 }
 
 
-def make_prompt(history_file, toolbar):
+def make_prompt(history_file, toolbar, add_images=None):
     """A prompt_toolkit session with history, slash-command completion and
     Alt+Enter for a new line. `toolbar` is a callable returning the bottom
-    toolbar text."""
+    toolbar text. `add_images(paths)` (paths, or None for the clipboard)
+    adds references and returns (added anything, lines to print): with it,
+    Ctrl+V pastes an image, and pasted image files become references."""
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
     from prompt_toolkit.completion import Completer, Completion
@@ -723,6 +725,35 @@ def make_prompt(history_file, toolbar):
     @kb.add("escape", "enter")
     def _newline(event):
         event.current_buffer.insert_text("\n")
+
+    if add_images is not None:
+        from prompt_toolkit.application import run_in_terminal
+        from prompt_toolkit.keys import Keys
+
+        def say(lines):
+            if lines:
+                run_in_terminal(lambda: [console.print(line) for line in lines])
+
+        @kb.add("c-v")
+        def _paste(event):
+            added, lines = add_images(None)
+            if not added:
+                from . import references
+                text = references.clipboard_text()
+                if text:
+                    event.current_buffer.insert_text(text.replace("\r\n", "\n"))
+                    return
+            say(lines)
+
+        @kb.add(Keys.BracketedPaste)
+        def _bracketed(event):
+            from . import references
+            data = event.data.replace("\r\n", "\n").replace("\r", "\n")
+            paths = references.image_paths(data)
+            if paths or not data.strip():
+                say(add_images(paths)[1])
+                return
+            event.current_buffer.insert_text(data)
 
     Path(history_file).parent.mkdir(parents=True, exist_ok=True)
     return PromptSession(
@@ -773,6 +804,7 @@ def help_renderable(keys=None):
     keys = keys or (("Enter", "send"), ("Alt+Enter", "new line"),
                     ("↑ / ↓", "previous / next message"),
                     ("Ctrl+C", "stop the current reply, or clear the line"),
+                    ("Ctrl+V", "paste: an image on the clipboard becomes a reference"),
                     ("Ctrl+D", "quit"))
     for key, desc in keys:
         table.add_row(Text(key, style="bold"), desc)

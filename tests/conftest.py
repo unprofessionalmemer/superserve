@@ -68,3 +68,11 @@ def no_real_memory_guard(monkeypatch):
     monkeypatch.setattr(memory, "_unload", lambda host, model, timeout=5: False)
     from superserve import chat
     monkeypatch.setattr(chat, "_warned_big", set())
+
+
+@pytest.fixture(autouse=True)
+def no_real_clipboard_reads(monkeypatch):
+    """Reading the clipboard (wl-paste, xclip, osascript, pbpaste) never
+    reaches the real one: by default it looks empty. A test fakes it."""
+    from superserve import references
+    monkeypatch.setattr(references, "_run", lambda cmd, timeout=10: (1, b"", "empty in tests"))

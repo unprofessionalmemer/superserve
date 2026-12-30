@@ -282,7 +282,7 @@ def test_inline_chat_goes_on_after_a_broken_connection(monkeypatch, capsys):
                 return next(lines)
             except StopIteration:
                 raise EOFError
-    monkeypatch.setattr(ui, "make_prompt", lambda path, toolbar: Prompt())
+    monkeypatch.setattr(ui, "make_prompt", lambda path, toolbar, add_images=None: Prompt())
     monkeypatch.setattr(chat, "model_runtime", lambda host, model: None)
     replies = [_Dies(ConnectionResetError(104, "reset")), _text_chunks("Back.")]
     with mock.patch.object(chat, "_open", lambda url, payload: replies.pop(0)):
