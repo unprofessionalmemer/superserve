@@ -326,6 +326,18 @@ shows the current state, and `/limits on` brings the limits back. The setting
 belongs to that chat: it's kept when you resume it, and a new chat or `/clear`
 starts with the limits on. While they're off, the status bar says "no limits".
 
+#### Transparent terminals
+
+If your terminal is see-through (or has a background image), type
+`/transparent` in the full-screen chat: SuperServe stops painting its own
+background, bars and code-block shading, so the terminal's background shows
+through. Code blocks get a coloured edge instead, and dialogs keep a solid
+background so they stay readable. It's remembered for next time
+(`superserve config set transparent true` does the same); `/transparent off`
+goes back. While it's on, plain named colours (like the yellow of a warning)
+come from your terminal's palette. The inline chat always shows the
+terminal's own background.
+
 #### Force stop
 
 Esc stops a reply, but the model stays loaded. A model too big for your

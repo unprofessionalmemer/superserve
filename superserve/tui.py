@@ -1078,6 +1078,19 @@ class SuperServeApp(App):
     #review-buttons { height: auto; margin: 1 0 0 0; align: center middle; }
     #review-buttons Button { margin: 0 1; }
     #qhelp { margin: 0; }
+
+    /* Transparent: paint no backgrounds, so the terminal's own (often
+       see-through) background shows. Dialogs keep theirs to stay readable. */
+    App.-transparent Screen { background: ansi_default; }
+    App.-transparent #topbar, App.-transparent #statusbar { background: transparent; }
+    App.-transparent .code { background: transparent; border-left: tall $primary 60%;
+                             padding: 0 1 0 0; }
+    App.-transparent ChatInput .text-area--cursor-line { background: transparent; }
+    App.-transparent MarkdownFence { background: transparent; }
+    App.-transparent * { scrollbar-background: ansi_default;
+                         scrollbar-background-hover: ansi_default;
+                         scrollbar-background-active: ansi_default;
+                         scrollbar-corner-color: ansi_default; }
     """
 
     BINDINGS = [
@@ -1103,6 +1116,7 @@ class SuperServeApp(App):
         if resume:
             self.session.load(resume)
         self.events = collections.deque()
+        self._transparent(bool(config.get("transparent")))
         self.cancel = None
         self.running = False
         self.state, self.state_label, self.state_since = "idle", "", time.monotonic()
@@ -1828,6 +1842,9 @@ class SuperServeApp(App):
         if name == "/help":
             await self.chat_log.mount(Note(ui.help_renderable(KEYS_HELP)))
             return
+        if name == "/transparent":
+            await self.chat_log.mount(Note(self.transparency(text.split()[1:])))
+            return
         notes = []
         if name == "/sessions":
             found = config.list_sessions(limit=15)
@@ -1859,6 +1876,36 @@ class SuperServeApp(App):
             self._show_references()
         self.refresh_details()
         self.poll_runtime()
+
+    def _transparent(self, on):
+        """Paint no backgrounds. Textual would turn the terminal's default
+        colour into a fixed one, so ANSI colours go to the terminal as they
+        are while it's on (SuperServe's own colours are exact either way)."""
+        self.set_class(on, "-transparent")
+        self.ansi_color = True if on else None
+        if self.is_running:
+            self.refresh_css(animate=False)  # restyle the screens under the app too
+
+    def transparency(self, args):
+        """/transparent [on|off]: switch it (saved for next time); no word
+        switches it over."""
+        word = args[0].lower() if args else ""
+        if word in ("on", "true", "yes"):
+            on = True
+        elif word in ("off", "false", "no"):
+            on = False
+        elif not word:
+            on = not self.has_class("-transparent")
+        else:
+            return "  [dim]/transparent on, /transparent off, or /transparent to switch[/]"
+        self._transparent(on)
+        try:
+            config.set_value("transparent", "true" if on else "false")
+        except OSError:
+            pass
+        return ("  transparent: the terminal's background shows through [dim](/transparent "
+                "off to go back)[/]" if on else "  transparent off: SuperServe paints its own "
+                "background")
 
     async def _clear_log(self):
         await self.chat_log.remove_children()

@@ -31,6 +31,8 @@ SETTINGS = {
                      "that can't see"),
     "think": (True, "the model writes a short plan before acting, shown as its thinking "
                     "(a little slower)"),
+    "transparent": (False, "full-screen chat: let the terminal's own background (and its "
+                           "transparency) show through"),
 }
 
 # Allowed range for whole-number settings.

@@ -860,3 +860,48 @@ def test_an_unexpected_error_is_shown_not_a_crash(monkeypatch):
         await _until(pilot, lambda: "ValueError: something odd" in _texts(app))
         assert app.is_running
     _run([], t)
+
+
+# ---- transparency ----
+
+def _paints(widget):
+    bg = widget.styles.background
+    return bg.a > 0 and bg.ansi is None  # an ANSI default colour is the terminal's own
+
+
+def test_transparent_paints_no_backgrounds_and_switches_live():
+    from superserve import config
+
+    async def t(pilot, app):
+        await pilot.pause(0.1)
+        assert not app.has_class("-transparent") and _paints(app.screen)
+        await _send(pilot, app, "/transparent")
+        await pilot.pause(0.2)
+        assert app.has_class("-transparent") and app.ansi_color is True
+        assert not _paints(app.screen)
+        assert not any(_paints(app.query_one(f"#{n}")) for n in ("topbar", "statusbar"))
+        assert config.get("transparent") is True      # kept for next time
+        await _send(pilot, app, "/transparent off")
+        await pilot.pause(0.2)
+        assert not app.has_class("-transparent") and app.ansi_color is None
+        assert _paints(app.screen) and config.get("transparent") is False
+    _run([], t)
+
+
+def test_transparent_setting_applies_at_start():
+    from superserve import config
+    config.set_value("transparent", "true")
+
+    async def t(pilot, app):
+        await pilot.pause(0.1)
+        assert app.has_class("-transparent") and not _paints(app.screen)
+        dialog_bg = tui.SuperServeApp.CSS.split("#dialog {")[1].split("}")[0]
+        assert "$surface" in dialog_bg  # dialogs stay readable
+    _run([], t)
+
+
+def test_inline_chat_explains_transparent():
+    said = []
+    chat._handle_slash("/transparent", chat.ChatSession("m", "http://h"), say=said.append)
+    assert "full-screen" in said[0]
+

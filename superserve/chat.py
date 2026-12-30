@@ -2016,6 +2016,10 @@ def _handle_slash(cmd, session, say=None):
     if c == "/accel":
         _accel_command(session, rest, say)
         return
+    if c == "/transparent":
+        say("  [dim]the inline chat always shows the terminal's own background; "
+            "/transparent is for the full-screen chat[/]")
+        return
     if c in ("/forcestop", "/unload"):
         force_stop_command(session.host, say)
         return

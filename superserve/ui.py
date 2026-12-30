@@ -690,6 +690,7 @@ SLASH_COMMANDS = {
     "/auto": "toggle asking before commands and file changes",
     "/limits": "tool limits for this chat: /limits off lifts them, /limits on restores",
     "/forcestop": "stop the model now and free its memory (also Ctrl+K / Esc twice)",
+    "/transparent": "full screen: let the terminal's background show through (on / off)",
     "/accel": "accelerated generation: /accel [regular|accelerated|turbo|workflows]",
     "/ref": "add an image from the clipboard (or paste it with Ctrl+V): /ref [file|clear|list]",
     "/clear": "start a fresh conversation",
