@@ -926,3 +926,31 @@ def test_a_cold_model_says_spinning_up_until_it_writes(monkeypatch):
         await pilot.pause(0.3)
     _run([Delayed(_text_reply("Hi."), 1.2)], t)
 
+
+
+def test_ctrl_a_selects_everything_in_the_text_box():
+    async def t(pilot, app):
+        app.input.load_text("first line\nsecond line")
+        app.input.move_cursor((1, 3))
+        await pilot.press("ctrl+a")
+        assert app.input.selected_text == "first line\nsecond line"
+        await pilot.press("x")  # typing replaces it
+        assert app.input.text == "x"
+        app.input.load_text("one\ntwo")
+        app.input.move_cursor((1, 2))
+        await pilot.press("home")  # Home still goes to the line start
+        assert app.input.cursor_location == (1, 0) and app.input.selected_text == ""
+    _run([], t)
+
+
+def test_ctrl_a_then_ctrl_c_copies_it_all():
+    copied = []
+
+    async def t(pilot, app):
+        app.input.load_text("all of this")
+        await pilot.press("ctrl+a")
+        await pilot.press("ctrl+c")
+        await pilot.pause(0.1)
+        assert copied == ["all of this"] and not app.running
+    with mock.patch.object(tui, "copy_text", lambda app, text: copied.append(text)):
+        _run([], t)

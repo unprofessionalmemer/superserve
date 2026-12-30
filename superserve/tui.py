@@ -49,6 +49,7 @@ KEYS_HELP = (
     ("Esc", "stop the current reply"),
     ("Ctrl+K / Esc twice", "force stop: stop the model and free its memory at once "
                            "(also the ■ force stop button)"),
+    ("Ctrl+A", "select everything in the text box (then type over it, or Ctrl+C / Ctrl+X)"),
     ("Ctrl+C", "copy the selected text (or stop the reply if nothing is selected)"),
     ("Select + right-click", "select text (drag over it), then right-click it: reply to "
                              "it, copy it, or ask the model to elaborate on it"),
@@ -514,7 +515,10 @@ def _result_summary(name, ok, output):
 
 class ChatInput(TextArea):
     """Multi-line input: Enter sends, Alt+Enter / Ctrl+J / Shift+Enter add a
-    line, ↑ / ↓ on the first / last line go through earlier messages."""
+    line, ↑ / ↓ on the first / last line go through earlier messages, Ctrl+A
+    selects everything (Home still goes to the start of the line)."""
+
+    BINDINGS = [Binding("ctrl+a", "select_all", "Select all", show=False)]
 
     class Submitted(Message):
         def __init__(self, text):
