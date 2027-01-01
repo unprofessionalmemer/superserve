@@ -137,12 +137,16 @@ class Title:
         self.set()
         return self
 
-    def set(self, status=None):
-        """Show "(status) superserve", or just "superserve"."""
+    def set(self, status=None, mark=None):
+        """Show "(status) superserve", or just "superserve". A `mark` goes in
+        front: the full-screen chat's spinner, so the tab shows it's alive."""
         self.status = status
         if not self.on:
             return
-        text = "".join(ch for ch in text_for(status) if ch.isprintable())
+        text = text_for(status)
+        if mark:
+            text = f"{mark} {text}"
+        text = "".join(ch for ch in text if ch.isprintable())
         if text != self.shown:
             self.shown = text
             self.writer(f"\x1b]0;{text}\x07")

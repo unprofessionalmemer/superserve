@@ -354,10 +354,24 @@ The full-screen chat moves where it helps you tell what's going on:
   model spins up
 - a force stop flashes the lines around the text box red
 - new parts of the chat fade in, and the title shimmers when it starts
+- a caret (▍) follows the reply as it's written, and blinks while the
+  model pauses
+- if you scroll up while a reply keeps going, "↓ new output below" pulses
+  above the text box; click it to jump to the end
+- files in the side panel glow for a moment after a tool touches them:
+  green when SuperServe created one, yellow when it changed one
+- "⚠ auto-approve" pulses amber in the status bar for as long as commands
+  run without asking (Ctrl+T)
+- the terminal tab's title gets a spinner while SuperServe works, so you
+  can tell from another tab that it's still going; "● (Needs you)" blinks
+  when it's waiting on you
+- the button you pick in a dialog lights up for a moment before it closes
+- a reference you paste lights up where it's listed above the text box
 
 If you prefer less motion, or you're on a slow connection where redraws
 flicker, type `/animations off` (or `superserve config set animations
-false`). Everything stands still at once, and spinners turn into `⋯`.
+false`). Everything stands still at once, spinners turn into `⋯`, and the
+caret stays solid.
 `/animations on` brings them back. The inline chat follows the same setting
 for its spinner.
 

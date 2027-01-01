@@ -122,7 +122,8 @@ def test_approval_dialog_allows_tool():
         labels = [str(b.label) for b in app.screen.query("Button")]
         assert labels == ["Allow (y)", "Deny (n)", "Always this chat (a)"]
         await pilot.press("y")
-        await _until(pilot, lambda: not app.running)
+        await _until(pilot, lambda: not app.running and not app.events)
+        await pilot.pause(0.1)   # the last events drawn
         assert open(target).read() == "hi"
         files = _plain(app.query_one("#p-files", Static))
         assert "made.txt" in files
@@ -136,7 +137,8 @@ def test_approval_dialog_deny_with_escape():
         await _send(pilot, app, "make a file")
         await _until(pilot, lambda: isinstance(app.screen, tui.ConfirmScreen))
         await pilot.press("escape")  # denies; does not stop the whole reply
-        await _until(pilot, lambda: not app.running)
+        await _until(pilot, lambda: not app.running and not app.events)
+        await pilot.pause(0.1)   # the last events drawn
         assert not os.path.exists(target)
         assert "declined" in _texts(app)
         assert app.session.history[-1]["content"] == "OK, I won't."

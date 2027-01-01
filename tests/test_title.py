@@ -87,7 +87,7 @@ def test_full_screen_chat_titles_follow_what_it_is_doing():
             super().__init__(stream=io.StringIO())
             self.on = True
 
-        def set(self, status=None):
+        def set(self, status=None, mark=None):
             self.status = status
             shown.append(status)
 

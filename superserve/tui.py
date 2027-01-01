@@ -39,7 +39,9 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import (Button, ContentSwitcher, Input, Markdown, OptionList, Static,
                              TextArea)
+from textual.widgets.markdown import MarkdownBlock
 from textual.widgets.option_list import Option
+from textual.content import Content
 
 from . import accel, chat, config, memory, providers, title, tools, ui
 
@@ -232,6 +234,20 @@ def _ease(t):
     return 1 - (1 - t) ** 3
 
 
+def _level(x, steps=12):
+    """x (0..1) in a few steps: a glow that only repaints when it visibly
+    changes, not every frame."""
+    return round(x * steps) / steps
+
+
+class JumpDown(Static):
+    """"↓ new output below": shown above the input box while you're scrolled
+    up and the reply goes on. Click it to jump to the end."""
+
+    def on_click(self):
+        self.app.jump_to_end()
+
+
 class FadeIn:
     """Fades its text in when it appears in the chat (unless animations are
     off). The app's frame timer moves the fade along."""
@@ -254,16 +270,47 @@ class FadeIn:
         return True
 
 
+CARET, CARET_STYLE = "▍", "bold #5fd7ff"
+
+
+class CaretBlock:
+    """A markdown block that can show the caret, ▍ after its last word, while
+    the reply is being written. The caret goes on what's drawn, never into the
+    markdown, so it can't change how the reply reads.
+    caret: None (none), True (shown) or False (blinked off: a space, so the
+    text keeps its shape and needs no layout)."""
+
+    caret = None
+
+    def set_content(self, content):
+        self._content = content
+        self.update(self._with_caret(content))
+
+    def _with_caret(self, content):
+        if self.caret is None:
+            return content
+        return content + Content.styled(CARET if self.caret else " ", CARET_STYLE)
+
+    def show_caret(self, state, layout=True):
+        if state == self.caret or not self.is_attached:
+            return
+        self.caret = state
+        self.update(self._with_caret(self._content), layout=layout)
+
+
 class ReplyMarkdown(Markdown):
     """A reply's markdown: each new paragraph, list or heading fades in as
-    it's written."""
+    it's written, and the last one carries the caret."""
 
     _fading = {}
 
     def get_block_class(self, block_name):
         base = super().get_block_class(block_name)
         if base not in self._fading:
-            self._fading[base] = type(base.__name__, (FadeIn, base), {})
+            # Blocks that draw their own text can carry the caret (code
+            # fences draw theirs differently).
+            caret = (CaretBlock,) if base.set_content is MarkdownBlock.set_content else ()
+            self._fading[base] = type(base.__name__, (FadeIn, *caret, base), {})
         return self._fading[base]
 
 
@@ -479,6 +526,7 @@ class CodeBlock(FadeIn, Static):
     TAIL = 3         # lines shown while it's being written
     COPY = "⧉ copy"
     COPIED, COPIED_FOR = "✓ copied", 1.5
+    caret = None   # as in CaretBlock, while the block is being written
 
     def __init__(self, lang=""):
         self.lang = (lang or "").split()[0] if (lang or "").strip() else ""
@@ -524,6 +572,11 @@ class CodeBlock(FadeIn, Static):
     def _gutter(self):
         return len(str(self.lines)) + 2 if self.lines > self.OPEN_UP_TO else 0
 
+    def show_caret(self, state, layout=True):
+        if state != self.caret and self.is_attached:
+            self.caret = state
+            self.draw()
+
     def draw(self):
         n = self.lines
         head = Text()
@@ -536,7 +589,9 @@ class CodeBlock(FadeIn, Static):
             if "".join(shown).strip():
                 head.append("\n").append_text(
                     self._code_text("\n".join(shown), first=max(n - len(shown) + 1, 1)))
-            self.update(head)
+            if self.caret is not None:
+                head.append(" " + (CARET if self.caret else " "), style=CARET_STYLE)
+            _paint(self, head)   # a caret blink keeps the shape: no layout
             return
         head.append("▾ " if self.expanded else "▸ ", style="cyan")
         head.append(self.lang or "code", style="bold cyan")
@@ -912,7 +967,29 @@ class FitsTerminal:
             widget.styles.max_height = rows
 
 
-class ConfirmScreen(FitsTerminal, PulsingBorder, ModalScreen):
+class FlashAnswer:
+    """The button you picked lights up for a moment before the dialog closes,
+    so you see which answer went (by key or by click)."""
+
+    FLASH = 0.25
+
+    def answer_with(self, button_id, result):
+        if getattr(self, "_answering", False):
+            return  # already answered: a second key mustn't answer again
+        self._answering = True
+        if not getattr(self.app, "motion", False):
+            self.dismiss(result)
+            return
+        for button in self.query(f"#{button_id}"):
+            button.add_class("-chosen")
+
+        def close():
+            if self.is_attached:
+                self.dismiss(result)   # not awaited: the timer runs on this screen
+        self.set_timer(self.FLASH, close)
+
+
+class ConfirmScreen(FlashAnswer, FitsTerminal, PulsingBorder, ModalScreen):
     """Asks before a command runs or a file changes."""
 
     MOST = 30   # rows of the request shown at once, however tall the terminal
@@ -963,10 +1040,10 @@ class ConfirmScreen(FitsTerminal, PulsingBorder, ModalScreen):
         getattr(self.query_one("#dialog-body"), f"scroll_{how}")(animate=False)
 
     def on_button_pressed(self, event: Button.Pressed):
-        self.dismiss(event.button.id)
+        self.answer_with(event.button.id, event.button.id)
 
     def action_answer(self, answer):
-        self.dismiss(answer)
+        self.answer_with(answer, answer)
 
 
 def _rgb(color):
@@ -1106,7 +1183,7 @@ class BorderEffect:
         return color, top, bottom
 
 
-class QuestionScreen(FitsTerminal, PulsingBorder, ModalScreen):
+class QuestionScreen(FlashAnswer, FitsTerminal, PulsingBorder, ModalScreen):
     """SuperServe asking you something: one tab per question plus a Review
     tab. Pick options with ↑ ↓ and Enter (or 1-9), or type your own answer;
     ← → or Tab move between tabs; the Review tab sends the answers."""
@@ -1301,10 +1378,11 @@ class QuestionScreen(FitsTerminal, PulsingBorder, ModalScreen):
 
     def on_button_pressed(self, event: Button.Pressed):
         if event.button.id == "send":
-            self.dismiss([{"selected": list(self.selected[i]), "own": self.own[i].strip()}
-                          for i in range(len(self.questions))])
+            self.answer_with("send", [{"selected": list(self.selected[i]),
+                                       "own": self.own[i].strip()}
+                                      for i in range(len(self.questions))])
         else:
-            self.dismiss(None)
+            self.answer_with("cancel", None)
 
     # -- keys ------------------------------------------------------------------
     def _typing(self):
@@ -1370,6 +1448,9 @@ class SuperServeApp(App):
     #refs.empty { display: none; }
     #replying { height: auto; max-height: 4; padding: 0 1; color: $text-muted; }
     #replying.empty { display: none; }
+    #below { height: 1; width: 100%; content-align: center middle; }
+    #below.empty { display: none; }
+    Button.-chosen { tint: white 55%; }
     #statusbar { height: 1; background: $boost; }
     #status-left { width: 1fr; padding: 0 1; }
     #status-right { width: auto; padding: 0 1; }
@@ -1479,6 +1560,13 @@ class SuperServeApp(App):
         self.fading = {}            # widget -> when it appeared, while it fades in
         self._side = None           # the side panel, once mounted
         self._settle = False        # panels were repainted without a layout
+        self._caret = None          # the block showing the reply's caret
+        self._caret_at = 0.0        # when the reply last wrote (the caret blinks after)
+        self._title_n = 0           # spinner frame in the terminal's title
+        self.unseen = False         # new output below while you're scrolled up
+        self.file_flash = {}        # path -> when the Files panel got it
+        self.files_created = set()  # files SuperServe made (not ones it changed)
+        self.ref_glow = None        # (index, when) of a reference just added
         self._set_motion(bool(config.get("animations")))
 
     # -- layout ------------------------------------------------------------
@@ -1494,6 +1582,7 @@ class SuperServeApp(App):
                 yield Static(classes="panel", id="p-activity")
                 yield Static(classes="panel", id="p-files")
         with Vertical(id="composer"):
+            yield JumpDown(id="below", classes="empty")
             yield Static(id="replying", classes="empty")
             yield Static(id="refs")
             yield Static(id="hints")
@@ -1557,17 +1646,29 @@ class SuperServeApp(App):
         if state != self.state or label != self.state_label:
             self.state, self.state_label = state, label
             self.state_since = time.monotonic()
-        if state in ("confirm", "question"):
-            title.current().set(title.NEEDS_YOU)
-        elif state == "wait" and label == chat.SPINNING_UP:
-            title.current().set("Spinning up")
-        elif state in ("wait", "stream"):
-            title.current().set(self.verb)
+        self._update_title()
+
+    # The terminal tab's title: "⠹ (Fiddling) superserve" with a spinner, so
+    # you can see from another tab that it's still going; "● (Needs you)"
+    # blinks once a second.
+    TITLE_SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def _update_title(self):
+        if self.state in ("confirm", "question"):
+            status, frames = title.NEEDS_YOU, "●●○○"
+        elif self._spinning_up():
+            status, frames = "Spinning up", SPIN_UP
+        elif self.state in ("wait", "stream"):
+            status, frames = self.verb, self.TITLE_SPIN
         else:
-            title.current().set(None)
+            status, frames = None, ""
+        mark = frames[self._title_n % len(frames)] if frames and self.motion else None
+        title.current().set(status, mark)
 
     def _tick(self):
         self._thinking_tick()
+        self._title_n += 1   # the timer runs 4 times a second
+        self._update_title()
         left = Text()
         elapsed = time.monotonic() - self.state_since
         spin = self._spin()
@@ -1602,7 +1703,7 @@ class SuperServeApp(App):
     def _paint_status_right(self):
         right = Text()
         if self.mem_tight is not None:
-            glow = _pulse(time.monotonic(), 1.2) if self.motion else 1.0
+            glow = _level(_pulse(time.monotonic(), 1.2)) if self.motion else 1.0
             right.append(f"▲ memory {self.mem_tight:.0%}",
                          style=f"bold {_hex(_mix((120, 40, 40), (255, 85, 85), glow))}")
             right.append("  ")
@@ -1612,7 +1713,12 @@ class SuperServeApp(App):
             right.append_text(bar)
             right.append("  ")
         if self.confirm.state["allow_all"]:
-            right.append("auto-approve ", style="yellow")
+            # Commands run without asking: a slow amber pulse that doesn't
+            # let you forget it.
+            glow = _level(_pulse(time.monotonic(), self.AUTO_PULSE)) if self.motion else 1.0
+            right.append("⚠ auto-approve",
+                         style=f"bold {_hex(_mix((110, 80, 20), (255, 200, 60), glow))}")
+            right.append("  ")
         if self.session.unlimited:
             right.append("no limits ", style="yellow")
         hint = "Esc stop  ^K force" if self.running else "^B panel  ^Q quit"
@@ -1821,13 +1927,43 @@ class SuperServeApp(App):
             return self._section("Files", [("", Text("none touched yet", style="dim"))])
         rows = []
         for path in self.files_changed[-8:]:
-            rows.append((Text("changed", style="yellow"), self._show_path(path)))
+            kind = "created" if path in self.files_created else "changed"
+            rows.append((Text(kind, style=self.FILE_KINDS[kind][0]),
+                         self._file_path(path, kind)))
         for path in self.files_read[-8:]:
-            rows.append(("read", self._show_path(path)))
+            rows.append(("read", self._file_path(path, "read")))
         return self._section("Files", rows)
+
+    FILE_FLASH = 1.2   # seconds a file just touched glows in the Files panel
+    FILE_KINDS = {"created": ("green", (95, 215, 135)), "changed": ("yellow", (255, 200, 60)),
+                  "read": ("", (95, 215, 255))}
+
+    def _file_path(self, path, kind):
+        """A path in the Files panel, glowing in its kind's colour for a moment
+        after the last tool call touched it."""
+        shown = self._show_path(path)
+        began = self.file_flash.get(path)
+        if began is None:
+            return shown
+        amount = 1 - (time.monotonic() - began) / self.FILE_FLASH
+        if amount <= 0:
+            return shown
+        return Text(shown, style=f"bold {_hex(_mix(self._fg(), self.FILE_KINDS[kind][1], _ease(amount)))}")
+
+    def _fg(self):
+        """The theme's text colour, as (r, g, b): glows fade into it."""
+        try:
+            c = Color.parse(self.get_css_variables()["foreground"])
+            return (c.r, c.g, c.b)
+        except Exception:
+            return (224, 224, 224)
 
     # -- things that move ---------------------------------------------------------
     ROLL = 0.6      # seconds for a number to roll to its new value
+    AUTO_PULSE = 2.0  # seconds for one pulse of the auto-approve badge
+    CARET_BLINK = 0.5  # seconds on, then off, once the reply pauses
+    BELOW_PULSE = 1.6  # seconds for one pulse of "new output below"
+    REF_GLOW = 1.2   # seconds a new reference glows
     SQUEEZE = 1.2   # seconds the context bar pulses after the chat is squeezed
     CTX_STOPS = ((0.0, (95, 215, 135)), (0.6, (95, 215, 135)), (0.8, (255, 200, 60)),
                  (0.95, (255, 95, 95)), (1.0, (255, 95, 95)))
@@ -1945,7 +2081,21 @@ class SuperServeApp(App):
         if self.tool_lines and not self.tool_lines[-1].done:
             running = self._tool_running()
             self.tool_lines[-1].tick(running, self._spin() if running else None)
+        self._blink_caret()
+        if self.unseen:
+            if not self._scrolled_up():
+                self._show_unseen(False)
+            elif self.motion:
+                self._paint_unseen()
+        if self.ref_glow is not None:
+            self._show_references()
         side = self._side is not None and not self._side.has_class("hidden")
+        if self.file_flash:
+            now = time.monotonic()
+            self.file_flash = {p: t for p, t in self.file_flash.items()
+                               if now - t < self.FILE_FLASH}
+            if side:  # the last frame (nothing glowing) puts the colours back
+                self._w("p-files").update(self._panel_files(), layout=False)
         # In-between frames repaint only; a layout follows once things settle.
         if side and self.motion and self._spinning_up():
             self._w("p-model").update(self._panel_model(), layout=False)
@@ -1961,8 +2111,64 @@ class SuperServeApp(App):
         elif self._settle and not self._spinning_up():
             self._settle = False
             self.refresh_details()
-        elif self.mem_tight is not None and self.motion:
-            self._paint_status_right()
+        elif (self.mem_tight is not None or self.confirm.state["allow_all"]) and self.motion:
+            self._paint_status_right()   # unchanged glow levels aren't resent
+
+    # -- the reply's caret --------------------------------------------------------
+    def _place_caret(self):
+        """Put the caret after the last thing the reply wrote: solid while it
+        writes, blinking once it pauses."""
+        target = self.current_code
+        if target is None and self.current_md is not None:
+            leaf = self.current_md
+            while leaf.children:
+                leaf = leaf.children[-1]
+            if isinstance(leaf, CaretBlock) and leaf.name in ("paragraph_open", "heading_open"):
+                target = leaf
+        if target is not self._caret:
+            self._hide_caret()
+            self._caret = target
+        self._caret_at = time.monotonic()
+        if target is not None:
+            target.show_caret(True)
+
+    def _hide_caret(self):
+        block, self._caret = self._caret, None
+        if block is not None:
+            block.show_caret(None)
+
+    def _blink_caret(self):
+        if self._caret is None:
+            return
+        on = (not self.motion
+              or int((time.monotonic() - self._caret_at) / self.CARET_BLINK) % 2 == 0)
+        self._caret.show_caret(on, layout=False)
+
+    # -- "new output below" ---------------------------------------------------
+    def _scrolled_up(self):
+        log = self.chat_log
+        if log.is_anchored:  # following the end until you scroll away
+            return bool(getattr(log, "_anchor_released", False))
+        return log.max_scroll_y - log.scroll_y > 1
+
+    def _show_unseen(self, on):
+        if on == self.unseen:
+            return
+        self.unseen = on
+        self._w("below").set_class(not on, "empty")
+        if on:
+            self._paint_unseen()
+
+    def _paint_unseen(self):
+        glow = _level(_pulse(time.monotonic(), self.BELOW_PULSE)) if self.motion else 1.0
+        t = Text("↓ new output below · click to jump",
+                 style=f"bold {_hex(_mix((40, 90, 110), (95, 215, 255), glow))}")
+        _paint(self._w("below"), t)
+
+    def jump_to_end(self):
+        self.chat_log.scroll_end(animate=False)
+        self.chat_log.anchor()
+        self._show_unseen(False)
 
     def _set_motion(self, on):
         self.motion = on
@@ -2009,14 +2215,20 @@ class SuperServeApp(App):
         self.refresh_details()
 
     # -- events from the agent thread ---------------------------------------------
+    SHOWN_EVENTS = {"text", "reasoning", "tool_call", "tool_result", "declined", "note",
+                    "helper"}
+
     async def _drain(self):
         if self._draining or not self.events:
             return
         self._draining = True
+        up = self._scrolled_up()
         try:
             while self.events:
                 event = self.events.popleft()
                 kind = event[0]
+                if up and kind in self.SHOWN_EVENTS:
+                    self._show_unseen(True)
                 if kind == "reasoning":
                     parts = [event[1]]
                     while self.events and self.events[0][0] == "reasoning":
@@ -2214,6 +2426,7 @@ class SuperServeApp(App):
                                              self._pending_text[nl + 1:])
             await self._append_md(chunk)
             self._line_start = chunk.endswith("\n")
+        self._place_caret()
 
     async def _drop_tail(self, count):
         """Remove the last `count` characters of the reply being written."""
@@ -2229,6 +2442,7 @@ class SuperServeApp(App):
             self.current_code.draw()
         elif self.current_md is not None:
             await self.current_md.update(self.current_md.source[:-count])
+        self._place_caret()
 
     async def _append_md(self, text):
         if self.current_md is None:
@@ -2243,6 +2457,7 @@ class SuperServeApp(App):
     async def _end_reply_text(self):
         """The model stopped writing (a tool call, a note or the end): show what
         was held back and close an open code block."""
+        self._hide_caret()
         pending, self._pending_text = self._pending_text, ""
         if self.current_code is not None:
             if pending.strip() and not pending.strip().startswith(_FENCE):
@@ -2264,7 +2479,8 @@ class SuperServeApp(App):
         if path and name in ("read", "write", "edit"):
             full = os.path.abspath(os.path.expanduser(str(path)))
             target = self.files_read if name == "read" else self.files_changed
-            self._pending_file = (target, full)
+            created = name == "write" and not os.path.exists(full)
+            self._pending_file = (target, full, created)
         else:
             self._pending_file = None
         self.refresh_details()
@@ -2275,10 +2491,14 @@ class SuperServeApp(App):
             self.activity[-1] = (icon, style, text)
         pending = getattr(self, "_pending_file", None)
         if pending and icon == "✓":
-            target, full = pending
+            target, full, created = pending
             if full in target:
                 target.remove(full)
             target.append(full)
+            if created:
+                self.files_created.add(full)
+            if self.motion:
+                self.file_flash[full] = time.monotonic()
         self._pending_file = None
         self.refresh_details()
 
@@ -2307,14 +2527,25 @@ class SuperServeApp(App):
         refs = self.session.references
         box = self._w("refs")
         if not refs:
-            box.update("")
+            self.ref_glow = None
+            _paint(box, Text())
             box.add_class("empty")
             return
+        glow = 0.0
+        if self.ref_glow is not None:
+            glow = 1 - (time.monotonic() - self.ref_glow[1]) / self.REF_GLOW
+            if glow <= 0:
+                glow, self.ref_glow = 0.0, None
         t = Text()
         for n, ref in enumerate(refs, 1):
-            t.append(f"⎘ {references.label(ref, n)}   ", style="cyan")
+            style = "cyan"
+            if glow and self.ref_glow and n - 1 == self.ref_glow[0]:
+                # just added: it lights up, then settles to the others' colour
+                style = f"bold {_hex(_mix((95, 215, 255), (255, 255, 255), _ease(glow)))}"
+            t.append(f"⎘ {references.label(ref, n)}", style=style)
+            t.append("   ")
         t.append("goes with your next message · Ctrl+V add another · /ref clear", style="dim")
-        box.update(t)
+        _paint(box, t)
         box.remove_class("empty")
 
     @work(thread=True, exclusive=True, group="clipboard")
@@ -2349,9 +2580,11 @@ class SuperServeApp(App):
             self.call_from_thread(self._reference_added, ref)
 
     def _reference_added(self, ref):
-        from . import references
+        """The new reference shows up above the input box (lit up for a moment,
+        unless animations are off)."""
+        if self.motion:
+            self.ref_glow = (len(self.session.references) - 1, time.monotonic())
         self._show_references()
-        self.notify(f"Reference {references.label(ref, len(self.session.references))} added")
 
     @work(thread=True, exclusive=True, group="clipboard")
     def action_add_reference(self):
@@ -2362,8 +2595,7 @@ class SuperServeApp(App):
             self.call_from_thread(self.notify, f"Couldn't add a reference: {e}",
                                   severity="warning")
             return
-        self.call_from_thread(self._show_references)
-        self.call_from_thread(self.notify, f"Reference {references.label(ref, len(self.session.references))} added")
+        self.call_from_thread(self._reference_added, ref)
 
     async def on_chat_input_submitted(self, message: ChatInput.Submitted):
         text = message.text.strip() or ("(see the reference)" if self.session.references else "")
@@ -2482,6 +2714,8 @@ class SuperServeApp(App):
 
     async def _clear_log(self):
         await self.chat_log.remove_children()
+        self._caret = None
+        self._show_unseen(False)
         self.current_md = None
         self.current_code, self._pending_text, self._line_start = None, "", True
         self.thinking = None
@@ -2489,6 +2723,7 @@ class SuperServeApp(App):
         self.last_stats = {}
         self._tweens.clear()
         self.activity, self.files_read, self.files_changed = [], [], []
+        self.files_created, self.file_flash = set(), {}
         self.session_tokens = 0
         self.started = datetime.now()
         await self.chat_log.mount(Note(self._welcome(), "welcome"))

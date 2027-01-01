@@ -4,6 +4,7 @@ import io
 import time
 
 from rich.console import Console
+from rich.text import Text
 from textual.widgets import Static
 
 from superserve import chat, config, memory, tui, ui
@@ -46,7 +47,8 @@ def test_a_tool_waiting_for_approval_doesnt_spin():
         line = app.tool_lines[-1]
         assert not any(f in _plain(line) for f in tui.SPINNER)
         await pilot.press("n")
-        await _until(pilot, lambda: not app.running)
+        await _until(pilot, lambda: not app.running and not app.events)
+        await pilot.pause(0.1)
         assert "⊘ bash" in _plain(line)
     _run([_tool_reply("bash", {"command": "ls"}), _text_reply("ok")], t)
 
@@ -465,3 +467,264 @@ def test_the_screen_behind_a_dialog_holds_still(monkeypatch):
         await pilot.press("n")
         await _until(pilot, lambda: not app.running)
     _run([_tool_reply("bash", {"command": "ls"}), _text_reply("ok")], t)
+
+
+# ---- the reply's caret ----
+
+def _caret_in(widget):
+    return tui.CARET in str(widget.render())
+
+
+def test_the_caret_follows_a_streaming_reply_and_goes_when_it_ends():
+    from test_tui import SlowStream
+
+    async def t(pilot, app):
+        await _send(pilot, app, "write")
+        await _until(pilot, lambda: app._caret is not None)
+        block = app._caret
+        assert _caret_in(block)
+        assert tui.CARET not in app.current_md.source           # drawn, not in the markdown
+        await pilot.press("escape")
+        await _until(pilot, lambda: not app.running and not app.events)
+        await pilot.pause(0.1)
+        assert app._caret is None and not _caret_in(block)
+        assert all(tui.CARET not in m.get("content", "") for m in app.session.history
+                   if isinstance(m.get("content"), str))
+    _run([SlowStream()], t)
+
+
+def test_the_caret_blinks_only_once_the_reply_pauses():
+    async def t(pilot, app):
+        await app._append_text("Hello there")
+        block = app._caret
+        assert block is not None and block.caret is True
+        app._caret_at = time.monotonic() - tui.SuperServeApp.CARET_BLINK - 0.05
+        app._blink_caret()
+        assert block.caret is False                             # off: a space, same shape
+        assert tui.CARET not in str(block.render())
+        await app._append_text(" more")                         # writing again: solid
+        assert block.caret is True
+        app._set_motion(False)
+        app._caret_at = time.monotonic() - tui.SuperServeApp.CARET_BLINK - 0.05
+        app._blink_caret()
+        assert block.caret is True                              # animations off: steady
+        await app._end_reply_text()
+        assert block.caret is None
+    _run([], t)
+
+
+def test_the_caret_sits_in_a_code_block_while_it_is_written():
+    async def t(pilot, app):
+        await app._append_text("```python\nx = 1\n")
+        assert app._caret is app.current_code
+        assert tui.CARET in _plain(app.current_code)
+        await app._append_text("```\nAfter.")
+        code = app.query(tui.CodeBlock).last()
+        assert tui.CARET not in _plain(code)
+        assert app._caret is not None and app._caret is not code
+        await app._end_reply_text()
+    _run([], t)
+
+
+# ---- "new output below" ----
+
+def test_new_output_while_scrolled_up_shows_a_marker_that_jumps_down():
+    async def t(pilot, app):
+        for i in range(60):
+            await app.chat_log.mount(tui.Note(f"line {i}"))
+        await pilot.pause(0.1)
+        below = app.query_one("#below")
+        assert below.has_class("empty")
+        app.chat_log.release_anchor()
+        app.chat_log.scroll_to(y=0, animate=False)
+        await pilot.pause(0.05)
+        app.events.append(("note", "more output", ""))
+        await pilot.pause(0.15)
+        assert not below.has_class("empty")
+        assert "new output below" in _plain(below)
+        app.jump_to_end()
+        await pilot.pause(0.1)
+        assert below.has_class("empty")
+        assert app.chat_log.scroll_y >= app.chat_log.max_scroll_y - 1
+    _run([], t)
+
+
+def test_no_marker_while_following_the_end():
+    async def t(pilot, app):
+        for i in range(60):
+            await app.chat_log.mount(tui.Note(f"line {i}"))
+        await pilot.pause(0.1)
+        app.events.append(("note", "more output", ""))
+        await pilot.pause(0.15)
+        assert app.query_one("#below").has_class("empty")
+    _run([], t)
+
+
+def test_the_marker_goes_when_you_scroll_back_down():
+    async def t(pilot, app):
+        for i in range(60):
+            await app.chat_log.mount(tui.Note(f"line {i}"))
+        await pilot.pause(0.1)
+        app.chat_log.release_anchor()
+        app.chat_log.scroll_to(y=0, animate=False)
+        await pilot.pause(0.05)
+        app.events.append(("note", "more output", ""))
+        await pilot.pause(0.15)
+        assert app.unseen
+        app.chat_log.scroll_end(animate=False)
+        await pilot.pause(0.2)
+        assert not app.unseen and app.query_one("#below").has_class("empty")
+    _run([], t)
+
+
+# ---- the Files panel ----
+
+def test_files_just_touched_glow_in_their_colour_then_settle(tmp_path):
+    made, changed = tmp_path / "new.py", tmp_path / "old.py"
+    changed.write_text("x")
+
+    async def t(pilot, app):
+        app._record_activity("write", {"path": str(made)})
+        app._finish_activity("✓", "green")
+        app._record_activity("edit", {"path": str(changed)})
+        app._finish_activity("✓", "green")
+        assert str(made) in app.files_created and str(changed) not in app.files_created
+        glowing = app._file_path(str(made), "created")
+        assert isinstance(glowing, Text) and str(glowing.style).startswith("bold #")
+        panel = _console_text(app._panel_files())
+        assert "created" in panel and "changed" in panel
+        await pilot.pause(tui.SuperServeApp.FILE_FLASH + 0.2)
+        assert app.file_flash == {}
+        assert not isinstance(app._file_path(str(made), "created"), Text)
+    _run([], t)
+
+
+def test_files_dont_glow_with_animations_off(tmp_path):
+    async def t(pilot, app):
+        app._set_motion(False)
+        app._record_activity("read", {"path": str(tmp_path / "a.py")})
+        app._finish_activity("✓", "green")
+        assert app.file_flash == {}
+    _run([], t)
+
+
+def _console_text(renderable):
+    con = Console(file=io.StringIO(), width=80, color_system=None)
+    con.print(renderable)
+    return con.file.getvalue()
+
+
+# ---- auto-approve ----
+
+def test_auto_approve_badge_pulses_in_the_status_bar():
+    async def t(pilot, app):
+        await pilot.press("ctrl+t")
+        seen = set()
+        for _ in range(12):
+            await pilot.pause(0.15)
+            right = app._w("status-right").content
+            assert "⚠ auto-approve" in right.plain
+            seen.add(str(right.spans[0].style))
+        assert len(seen) > 1                                    # it moves
+        app._set_motion(False)
+        app._paint_status_right()
+        assert str(app._w("status-right").content.spans[0].style) == "bold #ffc83c"
+    _run([], t)
+
+
+# ---- the terminal tab's title ----
+
+def test_the_tab_title_spins_while_working_and_blinks_when_it_needs_you():
+    from superserve import title as title_mod
+    shown = []
+
+    class Recorder(title_mod.Title):
+        def __init__(self):
+            super().__init__(stream=io.StringIO())
+            self.on = True
+
+        def set(self, status=None, mark=None):
+            shown.append((status, mark))
+
+    async def t(pilot, app):
+        app.set_state("wait", "thinking")
+        await pilot.pause(0.8)
+        marks = {m for s, m in shown if s == app.verb}
+        assert len(marks) > 1 and marks <= set(app.TITLE_SPIN)
+        app.set_state("confirm")
+        shown.clear()
+        await pilot.pause(1.1)
+        assert {m for s, m in shown if s == title_mod.NEEDS_YOU} == {"●", "○"}
+        app._set_motion(False)
+        app.set_state("wait", "thinking")
+        assert shown[-1] == (app.verb, None)
+        app.set_state("idle")
+        assert shown[-1] == (None, None)
+
+    title_mod.running(Recorder())
+    try:
+        _run([], t)
+    finally:
+        title_mod.running(None)
+
+
+def test_title_marks_go_in_front():
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+    from superserve import title as title_mod
+    stream = Tty()
+    t = title_mod.Title(stream=stream, konsole=False)
+    t.on = True
+    t.set("Fiddling", "⠹")
+    assert stream.getvalue().endswith("\x1b]0;⠹ (Fiddling) superserve\x07")
+
+
+# ---- the chosen button ----
+
+def test_the_chosen_button_flashes_before_the_dialog_closes():
+    async def t(pilot, app):
+        await _send(pilot, app, "list files")
+        await _until(pilot, lambda: isinstance(app.screen, tui.ConfirmScreen))
+        dialog = app.screen
+        await pilot.press("n")
+        assert dialog.query_one("#no").has_class("-chosen")
+        assert app.screen is dialog                             # still open, lit up
+        await pilot.press("y")                                  # too late: no second answer
+        assert not dialog.query_one("#yes").has_class("-chosen")
+        await _until(pilot, lambda: app.screen is not dialog)
+        await _until(pilot, lambda: not app.running and not app.events)
+        await pilot.pause(0.1)
+        assert "⊘ bash" in _plain(app.tool_lines[-1])
+    _run([_tool_reply("bash", {"command": "ls"}), _text_reply("ok")], t)
+
+
+def test_without_animations_the_dialog_closes_at_once():
+    async def t(pilot, app):
+        app._set_motion(False)
+        await _send(pilot, app, "list files")
+        await _until(pilot, lambda: isinstance(app.screen, tui.ConfirmScreen))
+        dialog = app.screen
+        await pilot.press("n")
+        await pilot.pause(0.05)
+        assert app.screen is not dialog
+    _run([_tool_reply("bash", {"command": "ls"}), _text_reply("ok")], t)
+
+
+# ---- references ----
+
+def test_a_new_reference_glows_instead_of_a_notification(monkeypatch):
+    notes = []
+
+    async def t(pilot, app):
+        monkeypatch.setattr(app, "notify", lambda msg, **k: notes.append(msg))
+        app.session.references.append({"path": "/tmp/shot.png", "name": "shot.png",
+                                       "mime": "image/png", "width": 6, "height": 3})
+        app._reference_added(app.session.references[-1])
+        refs = app._w("refs").content
+        assert "⎘" in refs.plain and str(refs.spans[0].style).startswith("bold #")
+        await pilot.pause(tui.SuperServeApp.REF_GLOW + 0.2)
+        assert app.ref_glow is None
+        assert str(app._w("refs").content.spans[0].style) == "cyan"
+        assert notes == []
+    _run([], t)
